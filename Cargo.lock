@@ -1726,9 +1726,11 @@ dependencies = [
 name = "lightdisks"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "bytesize",
  "eframe",
  "libc",
+ "naga",
  "rayon",
  "rfd",
  "tempfile",

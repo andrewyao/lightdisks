@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use eframe::egui::{
@@ -8,20 +9,24 @@ use eframe::egui::{
     Pos2, Rect as ERect, RichText, Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions,
     Vec2,
 };
+use eframe::egui_wgpu;
 
-use crate::city::{self, Block, Camera, District, Projection};
+use crate::city::{self, Block, Camera, District, Morph, Part, Projection};
 
 use crate::color::{self, OTHER, Palette, Rgb};
 use crate::hidden::Hidden;
 use crate::human_size;
 use crate::layout::{self, FolderTile, Item, Rect, Tile};
 use crate::render::{self, Raster};
+use crate::render3d::{self, Scene};
 use crate::scan::{self, Progress, ScanMsg};
 use crate::tree::{NodeId, Tree};
 
 const MIN_TILE_PX: f32 = 2.0;
 const MIN_FOLDER_PT: f32 = 3.0;
 const MAX_DEPTH: u8 = 4;
+/// How long the city takes to move to a new view root.
+const ZOOM_SECS: f64 = 0.6;
 const DEFAULT_DEPTH: u8 = 2;
 const LABEL_FONT: FontId = FontId::proportional(12.0);
 
@@ -61,6 +66,14 @@ pub struct Model {
     revision: u64,
     layout: Option<LayoutCache>,
     camera: Camera,
+    transition: Option<Transition>,
+}
+
+/// The city moving to a new view root. `start` is in egui seconds.
+struct Transition {
+    morph: Morph,
+    start: f64,
+    pan_from: [f32; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,6 +103,10 @@ enum Drawn {
     },
     City {
         blocks: Vec<Block>,
+        parts: Vec<Part>,
+        /// Index into `parts` of each block's roof.
+        roofs: Vec<Option<usize>>,
+        scene: Arc<Scene>,
         world: Rect,
     },
 }
@@ -104,6 +121,9 @@ impl App {
             Some(path) => start_scan(&cc.egui_ctx, path),
             None => Phase::Picking,
         };
+        if let Some(state) = &cc.wgpu_render_state {
+            render3d::install(state);
+        }
         App { phase }
     }
 
@@ -254,6 +274,7 @@ impl Model {
             revision: 0,
             layout: None,
             camera: Camera::default(),
+            transition: None,
         }
     }
 
@@ -456,8 +477,30 @@ impl Model {
             revision: self.revision,
             view: self.view,
         };
+        let now = ui.input(|i| i.time);
         if self.layout.as_ref().is_none_or(|l| l.key != key) {
-            self.layout = Some(self.build_layout(ui.ctx(), key, area.size()));
+            let fresh = self.build_layout(ui.ctx(), key, area.size());
+            if let Some(old) = &self.layout
+                && old.key.root != key.root
+            {
+                self.transition = self.morph(old, &fresh).map(|morph| Transition {
+                    morph,
+                    start: now,
+                    pan_from: self.camera.pan,
+                });
+                if self.transition.is_none() {
+                    self.camera.pan = [0.0, 0.0];
+                }
+            }
+            self.layout = Some(fresh);
+        }
+        let progress = self.transition.as_ref().map(|tr| {
+            let t = city::ease(((now - tr.start) / ZOOM_SECS) as f32);
+            self.camera.pan = tr.pan_from.map(|p| p * (1.0 - t));
+            t
+        });
+        if progress.is_some_and(|t| t >= 1.0) {
+            self.transition = None;
         }
         if matches!(self.view, View::Folders { city: true, .. }) {
             self.steer(ui, &response, area);
@@ -528,21 +571,45 @@ impl Model {
                 .map(|t| to_screen(t.rect));
                 (hovered.map(|h| h.0), hovered.map(|h| h.1), selected)
             }
-            Drawn::City { blocks, world } => {
+            Drawn::City {
+                blocks,
+                parts,
+                roofs,
+                scene,
+                world,
+            } => {
                 let projection = Projection::new(
                     &self.camera,
                     *world,
                     [area.min.x, area.min.y, area.width(), area.height()],
                 );
-                let hovered = paint_city(
-                    &painter,
-                    &self.tree,
-                    blocks,
-                    *world,
-                    &projection,
-                    pointer,
-                    self.selected,
-                );
+                let moving = self.transition.as_ref().zip(progress).map(|(tr, t)| {
+                    let (blocks, parts) = tr.morph.at(t);
+                    let scene = Arc::new(Scene::new(&blocks, &parts, *world));
+                    (roofs_of(&blocks, &parts), blocks, parts, scene)
+                });
+                let (blocks, parts, roofs, scene) = match &moving {
+                    Some((roofs, blocks, parts, scene)) => (blocks, parts, roofs, scene),
+                    None => (blocks, parts, roofs, scene),
+                };
+                if moving.is_some() {
+                    ui.ctx().request_repaint();
+                }
+                let hovered = pointer.filter(|_| moving.is_none()).and_then(|p| {
+                    let (origin, dir) = projection.ray([p.x, p.y]);
+                    city::pick(parts, origin, dir).map(|(block, _)| block)
+                });
+                let selected = self
+                    .selected
+                    .and_then(|s| blocks.iter().position(|b| b.item == s));
+                // Sized the way egui rounds the callback's viewport.
+                let px = |a: f32, b: f32| ((b * ppp).round() - (a * ppp).round()) as u32;
+                let size = [px(area.min.x, area.max.x), px(area.min.y, area.max.y)];
+                painter.add(egui_wgpu::Callback::new_paint_callback(
+                    area,
+                    render3d::frame(scene, &projection, *world, hovered, selected, size),
+                ));
+                roof_signs(&painter, &self.tree, blocks, parts, roofs, &projection);
                 if let (Some(i), Some(p)) = (hovered, pointer) {
                     let b = &blocks[i];
                     let label = format!(
@@ -584,7 +651,6 @@ impl Model {
             && let Some(dir) = self.hovered.and_then(|item| self.zoom_target(item))
         {
             self.root = dir;
-            self.camera.pan = [0.0, 0.0];
         }
 
         response.context_menu(|ui| {
@@ -626,6 +692,36 @@ impl Model {
                 ui.close();
             }
         });
+    }
+
+    /// The move from `old`'s city to `new`'s, when both are cities of the same
+    /// size and only the view root changed.
+    fn morph(&self, old: &LayoutCache, new: &LayoutCache) -> Option<Morph> {
+        let (
+            Drawn::City {
+                blocks: old_blocks,
+                parts: old_parts,
+                ..
+            },
+            Drawn::City {
+                blocks, parts, world, ..
+            },
+        ) = (&old.drawn, &new.drawn)
+        else {
+            return None;
+        };
+        let same = LayoutKey {
+            root: new.key.root,
+            ..old.key
+        };
+        (same == new.key).then(|| {
+            Morph::new(
+                &self.tree,
+                *world,
+                (old.key.root, old_blocks, old_parts),
+                (new.key.root, blocks, parts),
+            )
+        })
     }
 
     fn zoom_target(&self, item: Item) -> Option<NodeId> {
@@ -691,8 +787,12 @@ impl Model {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs() as i64);
                     let blocks = city::build(&self.tree, &stats, &tiles, &fills, scale, now);
+                    let parts = city::massing(&blocks, scale);
                     Drawn::City {
+                        roofs: roofs_of(&blocks, &parts),
+                        scene: Arc::new(Scene::new(&blocks, &parts, rect)),
                         blocks,
+                        parts,
                         world: rect,
                     }
                 } else {
@@ -877,114 +977,71 @@ fn shorten(name: &str) -> String {
     }
 }
 
-const GROUND: Rgb = [30, 31, 36];
-/// Floor height as a fraction of the city's width.
-const FLOOR: f32 = 0.009;
-/// The smallest a window bay or a facade course may be on screen.
-const BAY_PX: f32 = 10.0;
-const COURSE_PX: f32 = 3.0;
-
-/// Paints the city back to front into one mesh and returns the block under
-/// `pointer`, outlining it and the selected block. Each tower's roof carries
-/// its folder's name.
-fn paint_city(
+/// Names the folders whose roofs face the camera unhidden and are big enough
+/// on screen to letter, flat across their top tier.
+fn roof_signs(
     painter: &Painter,
     tree: &Tree,
     blocks: &[Block],
-    world: Rect,
+    parts: &[Part],
+    roofs: &[Option<usize>],
     projection: &Projection,
-    pointer: Option<Pos2>,
-    selected: Option<Item>,
-) -> Option<usize> {
+) {
     let mut mesh = Mesh::default();
-    let scale = world.w.max(world.h);
-    let margin = scale * 0.03;
-    let (x0, y0, x1, y1) = (
-        world.x - margin,
-        world.y - margin,
-        world.x + world.w + margin,
-        world.y + world.h + margin,
-    );
-    if let Some(ground) = project_quad(
-        projection,
-        &[[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0]],
-    ) {
-        add_quad(&mut mesh, ground, rgb(GROUND));
-    }
-
-    let floor = scale * FLOOR;
-    // Visible faces on screen, in paint order, for hit testing.
-    let mut hits: Vec<(usize, [Pos2; 4])> = Vec::new();
-    for i in city::paint_order(blocks, projection) {
-        let b = &blocks[i];
-        let fill = jitter(b.fill, i);
-        for (n, (normal, corners)) in city::faces(b).into_iter().enumerate() {
-            if !projection.faces(corners[0], normal) {
-                continue;
-            }
-            let Some(quad) = project_quad(projection, &corners) else {
-                continue;
-            };
-            let wall = n > 0;
-            if !wall {
-                match b.shape {
-                    city::Shape::Platform => add_quad(&mut mesh, quad, rgb(fill)),
-                    city::Shape::Tower => {
-                        let roof = mix(roof_of(b.district), fill, 0.25);
-                        add_quad(&mut mesh, quad, rgb(shade(roof, weathering(b.age_days))));
-                        if b.district == District::Gallery {
-                            park(&mut mesh, projection, &corners, i);
-                        }
-                    }
-                }
-            } else if b.shape == city::Shape::Platform {
-                add_quad(&mut mesh, quad, rgb(shade(fill, wall_tone(normal))));
-            } else {
-                let face = Facade {
-                    projection,
-                    corners,
-                    quad,
-                    normal,
-                    floor,
-                    block: i,
-                    weathering: weathering(b.age_days),
-                };
-                face.paint(&mut mesh, b.district);
-            }
-            let edge = Color32::from_black_alpha(if wall { 90 } else { 150 });
-            for k in 0..4 {
-                add_line(&mut mesh, quad[k], quad[(k + 1) % 4], 1.0, edge);
-            }
-            hits.push((i, quad));
-            if !wall
-                && b.shape == city::Shape::Tower
-                && let Item::Node(id) = b.item
-            {
-                roof_sign(&mut mesh, painter, projection, &corners, &tree.node(id).name);
-            }
+    let eye = projection.eye;
+    for (i, b) in blocks.iter().enumerate() {
+        let (city::Shape::Tower, Item::Node(id), Some(k)) = (b.shape, b.item, roofs[i]) else {
+            continue;
+        };
+        let p = &parts[k];
+        let z = p.top();
+        if eye[2] <= z {
+            continue;
+        }
+        let [x, y, _] = p.min;
+        let (x1, y1) = (x + p.size[0], y + p.size[1]);
+        let corners = [[x, y, z], [x1, y, z], [x1, y1, z], [x, y1, z]];
+        let Some(q) = project_quad(projection, &corners) else {
+            continue;
+        };
+        if q[0].distance(q[2]).max(q[1].distance(q[3])) < SIGN_MIN_ROOF_PX {
+            continue;
+        }
+        let center = [(x + x1) / 2.0, (y + y1) / 2.0, z];
+        let to = city::sub(center, eye);
+        let dist = city::dot(to, to).sqrt();
+        let hidden = city::pick(parts, eye, city::scale_v(to, 1.0 / dist))
+            .is_some_and(|(hit, t)| hit != i && t < dist * 0.995);
+        if !hidden {
+            roof_sign(
+                &mut mesh,
+                painter,
+                projection,
+                &corners,
+                &tree.node(id).name,
+            );
         }
     }
     painter.add(Shape::mesh(mesh));
-
-    let hovered = pointer.and_then(|p| {
-        hits.iter()
-            .rev()
-            .find(|(_, q)| contains(q, p))
-            .map(|&(i, _)| i)
-    });
-    let outline = |i: usize, stroke: Stroke| {
-        for (_, q) in hits.iter().filter(|(j, _)| *j == i) {
-            painter.add(Shape::closed_line(q.to_vec(), stroke));
-        }
-    };
-    if let Some(s) = selected.and_then(|s| blocks.iter().position(|b| b.item == s)) {
-        outline(s, Stroke::new(2.0, Color32::YELLOW));
-    }
-    if let Some(h) = hovered {
-        outline(h, Stroke::new(1.5, Color32::WHITE));
-    }
-    hovered
 }
+
+/// For each block, the part whose top is its roof: the highest tier of its
+/// body.
+fn roofs_of(blocks: &[Block], parts: &[Part]) -> Vec<Option<usize>> {
+    let mut roofs: Vec<Option<usize>> = vec![None; blocks.len()];
+    for (k, p) in parts.iter().enumerate() {
+        if matches!(p.material, city::Material::Facade(_))
+            && roofs[p.block].is_none_or(|r| parts[r].top() < p.top())
+        {
+            roofs[p.block] = Some(k);
+        }
+    }
+    roofs
+}
+
+/// Roofs smaller than this across on screen go unlettered without testing
+/// whether they show.
+const SIGN_MIN_ROOF_PX: f32 = 30.0;
 
 /// Text taller than this many points on screen is laid out afresh at a bigger
 /// size, so glyphs stay sharp up close; shorter than the minimum is skipped.
@@ -1046,9 +1103,8 @@ fn roof_sign(
             ]
         }
     };
-    let layout = |pt: f32| {
-        painter.layout_no_wrap(name.to_owned(), FontId::proportional(pt), Color32::WHITE)
-    };
+    let layout =
+        |pt: f32| painter.layout_no_wrap(name.to_owned(), FontId::proportional(pt), Color32::WHITE);
     let probe = layout(SIGN_PROBE_PT);
     let at = place(probe.size());
     let (Some(top), Some(bottom)) = (
@@ -1097,317 +1153,6 @@ fn roof_sign(
     }
 }
 
-/// Brightness of a wall lit from the upper left of the default view.
-fn wall_tone(normal: city::Vec3) -> f32 {
-    let light = city::normalize([-0.45, -0.8, 0.0]);
-    0.68 + 0.4 * city::dot(normal, light).max(0.0)
-}
-
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    std::array::from_fn(|k| (a[k] as f32 + (b[k] as f32 - a[k] as f32) * t) as u8)
-}
-
-/// A roof for its district: glass, tar, grass, steel, shingles or gravel.
-fn roof_of(district: District) -> Rgb {
-    match district {
-        District::Office => [92, 140, 176],
-        District::Entertainment => [58, 36, 74],
-        District::Gallery => [86, 148, 70],
-        District::Warehouse => [176, 180, 182],
-        District::Residential => [104, 58, 46],
-        District::Mixed => [132, 130, 124],
-    }
-}
-
-/// How much an untouched building has darkened: 1 when fresh, down to 0.72
-/// after six years.
-fn weathering(age_days: f32) -> f32 {
-    1.0 - 0.28 * (age_days / (6.0 * 365.0)).clamp(0.0, 1.0)
-}
-
-/// Trees dotted over a gallery's rooftop park. `roof` runs round the top face.
-fn park(mesh: &mut Mesh, projection: &Projection, roof: &[city::Vec3; 4], block: usize) {
-    let at = |u: f32, v: f32| {
-        city::lerp3(
-            city::lerp3(roof[0], roof[1], u),
-            city::lerp3(roof[3], roof[2], u),
-            v,
-        )
-    };
-    let crown = Color32::from_rgb(38, 96, 44);
-    for k in 0..7 {
-        let u = 0.12 + 0.76 * (hash(block, 100 + k) % 100) as f32 / 100.0;
-        let v = 0.12 + 0.76 * (hash(block, 200 + k) % 100) as f32 / 100.0;
-        let r = 0.06;
-        if let Some(q) = project_quad(
-            projection,
-            &[at(u - r, v - r), at(u + r, v - r), at(u + r, v + r), at(u - r, v + r)],
-        ) {
-            add_quad(mesh, q, crown);
-        }
-    }
-}
-
-fn shade(c: Rgb, t: f32) -> Rgb {
-    c.map(|v| (v as f32 * t).min(255.0) as u8)
-}
-
-/// One visible tower wall. `corners` run top left, top right, bottom right,
-/// bottom left as seen from outside; `(u, v)` addresses the wall from the top
-/// left, so details stay in perspective.
-struct Facade<'a> {
-    projection: &'a Projection,
-    corners: [city::Vec3; 4],
-    quad: [Pos2; 4],
-    normal: city::Vec3,
-    floor: f32,
-    block: usize,
-    weathering: f32,
-}
-
-const GLASS_SKY: Rgb = [168, 212, 240];
-const GLASS_DEEP: Rgb = [22, 52, 78];
-const CONCRETE: Rgb = [158, 154, 146];
-const BRICK: Rgb = [146, 62, 44];
-const STEEL: Rgb = [150, 158, 164];
-const STONE: Rgb = [222, 214, 196];
-const NIGHTCLUB: Rgb = [44, 30, 62];
-const NEON_PINK: Rgb = [255, 64, 180];
-const NEON_CYAN: Rgb = [60, 230, 255];
-const WARM_LIGHT: Rgb = [255, 206, 130];
-
-impl Facade<'_> {
-    fn paint(&self, mesh: &mut Mesh, district: District) {
-        // Neighbouring buildings of one district vary a little, like real ones.
-        let vary = 0.88 + 0.24 * (hash(self.block, 3) % 100) as f32 / 100.0;
-        let tone = wall_tone(self.normal) * vary * self.weathering;
-        match district {
-            District::Office => self.glass(mesh),
-            District::Mixed => {
-                add_quad(mesh, self.quad, rgb(shade(CONCRETE, tone)));
-                self.windows(mesh, (0.22, 0.78, 0.25, 0.75), 2, 25);
-            }
-            District::Residential => {
-                add_quad(mesh, self.quad, rgb(shade(BRICK, tone)));
-                self.courses(mesh, false, Color32::from_black_alpha(45));
-                self.windows(mesh, (0.32, 0.68, 0.3, 0.75), 2, 45);
-                self.balconies(mesh);
-            }
-            District::Warehouse => {
-                add_quad(mesh, self.quad, rgb(shade(STEEL, tone)));
-                self.courses(mesh, true, Color32::from_black_alpha(40));
-                self.strip(mesh, (0.0, 0.08, 1.0, 0.16), Color32::from_rgb(40, 48, 56));
-                self.strip(
-                    mesh,
-                    (0.38, 0.55, 0.62, 1.0),
-                    rgb(shade([96, 100, 104], tone)),
-                );
-            }
-            District::Gallery => {
-                add_quad(mesh, self.quad, rgb(shade(STONE, tone)));
-                self.colonnade(mesh);
-            }
-            District::Entertainment => {
-                add_quad(mesh, self.quad, rgb(shade(NIGHTCLUB, tone)));
-                self.neon(mesh);
-            }
-        }
-    }
-
-    /// A slab under every other floor of windows, like balconies.
-    fn balconies(&self, mesh: &mut Mesh) {
-        let (cols, rows) = self.bays(2);
-        if cols == 0 {
-            return;
-        }
-        let slab = Color32::from_rgb(196, 190, 180);
-        for r in (0..rows).step_by(2) {
-            let v = (r as f32 + 0.78) / rows as f32;
-            self.strip(mesh, (0.04, v, 0.96, v + 0.1 / rows as f32), slab);
-        }
-    }
-
-    /// Tall, narrow gallery windows between stone columns, under a cornice.
-    fn colonnade(&self, mesh: &mut Mesh) {
-        self.strip(mesh, (0.0, 0.0, 1.0, 0.06), Color32::from_black_alpha(50));
-        let (cols, _) = self.bays(2);
-        let glass = Color32::from_rgb(46, 58, 70);
-        for c in 0..cols {
-            let u = c as f32 / cols as f32;
-            let w = 1.0 / cols as f32;
-            self.strip(mesh, (u + 0.3 * w, 0.14, u + 0.7 * w, 0.92), glass);
-        }
-    }
-
-    /// Glowing signs in alternating colors, with a bright marquee at street
-    /// level.
-    fn neon(&self, mesh: &mut Mesh) {
-        let (cols, rows) = self.bays(3);
-        let colors = [NEON_PINK, NEON_CYAN, [255, 210, 60]];
-        let first = hash(self.block, 5) as usize;
-        for r in (1..rows).step_by(2) {
-            let v = r as f32 / rows as f32;
-            let c = colors[(first + r) % colors.len()];
-            self.strip(
-                mesh,
-                (0.08, v - 0.012, 0.92, v + 0.012),
-                Color32::from_rgba_unmultiplied(c[0], c[1], c[2], 220),
-            );
-        }
-        let sign = (hash(self.block, 9) % 60) as f32 / 100.0;
-        let tall = colors[first % colors.len()];
-        self.strip(mesh, (sign + 0.15, 0.08, sign + 0.24, 0.6), rgb(tall));
-        self.strip(mesh, (0.0, 0.86, 1.0, 0.94), rgb([255, 236, 170]));
-        let bulbs = cols.max(1) * 4;
-        for k in 0..bulbs {
-            let u = (k as f32 + 0.5) / bulbs as f32;
-            self.strip(
-                mesh,
-                (u - 0.01, 0.88, u + 0.01, 0.92),
-                Color32::from_rgb(255, 120, 40),
-            );
-        }
-    }
-
-    /// A curtain wall: sky reflected at the top fading to deep water-blue,
-    /// brighter at grazing angles, crossed by a sheen and thin mullions.
-    fn glass(&self, mesh: &mut Mesh) {
-        let mid = city::lerp3(self.corners[0], self.corners[2], 0.5);
-        let to_eye = city::normalize([
-            self.projection.eye[0] - mid[0],
-            self.projection.eye[1] - mid[1],
-            self.projection.eye[2] - mid[2],
-        ]);
-        let grazing = 1.0 - city::dot(to_eye, self.normal).clamp(0.0, 1.0);
-        let reflect = 0.35 + 0.65 * grazing * grazing;
-        let top = rgb(mix(GLASS_DEEP, GLASS_SKY, reflect));
-        let bottom = rgb(mix(GLASS_DEEP, GLASS_SKY, reflect * 0.25));
-        let base = mesh.vertices.len() as u32;
-        for (p, c) in self.quad.into_iter().zip([top, top, bottom, bottom]) {
-            mesh.colored_vertex(p, c);
-        }
-        mesh.add_triangle(base, base + 1, base + 2);
-        mesh.add_triangle(base, base + 2, base + 3);
-
-        let start = 0.15 + 0.6 * (hash(self.block, 11) % 100) as f32 / 100.0;
-        if let Some(q) = self.project(&[
-            self.at(start, 0.0),
-            self.at((start + 0.14).min(1.0), 0.0),
-            self.at((start - 0.2).max(0.0), 1.0),
-            self.at((start - 0.32).max(0.0), 1.0),
-        ]) {
-            add_quad(mesh, q, Color32::from_white_alpha(28));
-        }
-
-        let (cols, rows) = self.bays(3);
-        let mullion = Color32::from_rgba_premultiplied(10, 20, 30, 110);
-        for c in 1..cols {
-            let u = c as f32 / cols as f32;
-            self.strip(mesh, (u - 0.006, 0.0, u + 0.006, 1.0), mullion);
-        }
-        for r in 1..rows {
-            let v = r as f32 / rows as f32;
-            self.strip(mesh, (0.0, v - 0.01, 1.0, v + 0.01), mullion);
-        }
-    }
-
-    /// Mortar courses for brick, or plank seams for wood, spaced so they stay
-    /// a few pixels apart on screen.
-    fn courses(&self, mesh: &mut Mesh, vertical: bool, color: Color32) {
-        let (along, across) = if vertical {
-            (self.screen_width(), self.screen_height())
-        } else {
-            (self.screen_height(), self.screen_width())
-        };
-        if across < BAY_PX {
-            return;
-        }
-        let n = ((along / COURSE_PX) as usize).min(120);
-        for k in 1..n {
-            let t = k as f32 / n as f32;
-            let half = 0.18 / n as f32;
-            let r = if vertical {
-                (t - half, 0.0, t + half, 1.0)
-            } else {
-                (0.0, t - half, 1.0, t + half)
-            };
-            self.strip(mesh, r, color);
-        }
-    }
-
-    /// Punched windows, one row per floor. `bay` is the window's `(u0, u1,
-    /// v0, v1)` within its cell; `wide` is floors per bay width.
-    fn windows(&self, mesh: &mut Mesh, bay: (f32, f32, f32, f32), wide: usize, lit_pct: u32) {
-        let (cols, rows) = self.bays(wide);
-        if cols == 0 || rows == 0 {
-            return;
-        }
-        let dark = Color32::from_rgb(24, 26, 34);
-        let lit = rgb(WARM_LIGHT);
-        for r in 0..rows {
-            for c in 0..cols {
-                let (u, v) = (c as f32, r as f32);
-                let (cw, rh) = (cols as f32, rows as f32);
-                let on = hash(self.block, r * 64 + c) % 100 < lit_pct;
-                self.strip(
-                    mesh,
-                    (
-                        (u + bay.0) / cw,
-                        (v + bay.2) / rh,
-                        (u + bay.1) / cw,
-                        (v + bay.3) / rh,
-                    ),
-                    if on { lit } else { dark },
-                );
-            }
-        }
-    }
-
-    /// Columns and floors of window bays, each bay `wide` floors across,
-    /// thinned until every bay is at least `BAY_PX` on screen.
-    fn bays(&self, wide: usize) -> (usize, usize) {
-        let [tl, tr, _, bl] = self.corners;
-        let width = ((tr[0] - tl[0]).powi(2) + (tr[1] - tl[1]).powi(2)).sqrt();
-        let height = tl[2] - bl[2];
-        let cols = ((width / (self.floor * wide as f32)) as usize)
-            .min((self.screen_width() / BAY_PX) as usize)
-            .min(14);
-        let rows = ((height / self.floor) as usize)
-            .min((self.screen_height() / BAY_PX) as usize)
-            .min(36);
-        (cols, rows)
-    }
-
-    fn screen_width(&self) -> f32 {
-        self.quad[0].distance(self.quad[1])
-    }
-
-    fn screen_height(&self) -> f32 {
-        self.quad[0].distance(self.quad[3])
-    }
-
-    fn at(&self, u: f32, v: f32) -> city::Vec3 {
-        let [tl, tr, br, bl] = self.corners;
-        city::lerp3(city::lerp3(tl, tr, u), city::lerp3(bl, br, u), v)
-    }
-
-    fn project(&self, points: &[city::Vec3; 4]) -> Option<[Pos2; 4]> {
-        project_quad(self.projection, points)
-    }
-
-    fn strip(&self, mesh: &mut Mesh, (u0, v0, u1, v1): (f32, f32, f32, f32), color: Color32) {
-        let points = [
-            self.at(u0, v0),
-            self.at(u1, v0),
-            self.at(u1, v1),
-            self.at(u0, v1),
-        ];
-        if let Some(q) = self.project(&points) {
-            add_quad(mesh, q, color);
-        }
-    }
-}
-
 fn project_quad(projection: &Projection, corners: &[city::Vec3; 4]) -> Option<[Pos2; 4]> {
     let mut out = [Pos2::ZERO; 4];
     for (o, &c) in out.iter_mut().zip(corners) {
@@ -1424,36 +1169,6 @@ fn add_quad(mesh: &mut Mesh, q: [Pos2; 4], color: Color32) {
     }
     mesh.add_triangle(base, base + 1, base + 2);
     mesh.add_triangle(base, base + 2, base + 3);
-}
-
-fn add_line(mesh: &mut Mesh, a: Pos2, b: Pos2, width: f32, color: Color32) {
-    let d = b - a;
-    let len = d.length();
-    if len < 0.5 {
-        return;
-    }
-    let n = Vec2::new(-d.y, d.x) / len * (width / 2.0);
-    add_quad(mesh, [a + n, b + n, b - n, a - n], color);
-}
-
-fn contains(q: &[Pos2; 4], p: Pos2) -> bool {
-    let side = |a: Pos2, b: Pos2| (b - a).x * (p - a).y - (b - a).y * (p - a).x;
-    let s: Vec<f32> = (0..4).map(|k| side(q[k], q[(k + 1) % 4])).collect();
-    s.iter().all(|&v| v >= 0.0) || s.iter().all(|&v| v <= 0.0)
-}
-
-/// Nudges a block's color so neighbours of the same folder stay apart.
-fn jitter(c: Rgb, block: usize) -> Rgb {
-    let t = 0.9 + 0.2 * (hash(block, 7) % 100) as f32 / 100.0;
-    c.map(|v| (v as f32 * t).min(255.0) as u8)
-}
-
-fn hash(a: usize, b: usize) -> u32 {
-    let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    h ^= h >> 31;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    (h >> 32) as u32
 }
 
 fn hover_label(painter: &Painter, pointer: Pos2, text: String) {
@@ -1477,13 +1192,14 @@ fn district_name(d: District) -> &'static str {
 
 /// Which building stands for which kind of contents, with the roof note.
 fn district_legend(ui: &mut egui::Ui) {
-    let rows = [
-        (District::Office, GLASS_SKY),
-        (District::Entertainment, NEON_PINK),
-        (District::Gallery, STONE),
-        (District::Warehouse, STEEL),
-        (District::Residential, BRICK),
-        (District::Mixed, CONCRETE),
+    // Each district's facade, as it reads from afar.
+    let rows: [(District, Rgb); 6] = [
+        (District::Office, [96, 150, 190]),
+        (District::Entertainment, [255, 64, 180]),
+        (District::Gallery, [222, 214, 196]),
+        (District::Warehouse, [150, 158, 164]),
+        (District::Residential, [146, 62, 44]),
+        (District::Mixed, [158, 154, 146]),
     ];
     egui::Grid::new("districts").num_columns(2).show(ui, |ui| {
         for (district, color) in rows {

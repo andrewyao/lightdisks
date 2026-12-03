@@ -211,7 +211,7 @@ fn worst_ratio(sum: f64, lo: f64, hi: f64, side: f64) -> f64 {
 
 /// What a folder-view tile stands for: a folder, or the direct files of `dir`
 /// merged into one tile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Item {
     Node(NodeId),
     Files { dir: NodeId, bytes: u64 },

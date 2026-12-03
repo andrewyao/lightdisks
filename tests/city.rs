@@ -251,27 +251,366 @@ fn the_default_camera_keeps_the_flat_views_orientation() {
     assert!(p.project([400.0, 300.0, 100.0]).unwrap()[1] < at(400.0, 300.0)[1]);
 }
 
+const SCREEN: [f32; 4] = [20.0, 10.0, 1000.0, 800.0];
+
 #[test]
-fn paint_order_puts_parents_before_children_and_far_before_near() {
+fn the_gpu_matrix_puts_points_where_projection_does() {
+    let camera = Camera {
+        yaw: 0.7,
+        pitch: 0.4,
+        zoom: 1.6,
+        pan: [30.0, -12.0],
+    };
+    let p = Projection::new(&camera, WORLD, SCREEN);
+    let m = p.view_proj();
+    for point in [[0.0, 0.0, 0.0], [400.0, 300.0, 120.0], [800.0, 600.0, 5.0]] {
+        let clip: [f32; 4] = std::array::from_fn(|r| {
+            (0..4)
+                .map(|c| m[c][r] * [point[0], point[1], point[2], 1.0][c])
+                .sum()
+        });
+        let ndc = [clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3]];
+        let screen = [
+            SCREEN[0] + SCREEN[2] / 2.0 * (1.0 + ndc[0]),
+            SCREEN[1] + SCREEN[3] / 2.0 * (1.0 - ndc[1]),
+        ];
+        let want = p.project(point).unwrap();
+        assert!((screen[0] - want[0]).abs() < 0.01 && (screen[1] - want[1]).abs() < 0.01);
+        // Reversed depth: in range, nearer points greater.
+        assert!(ndc[2] > 0.0 && ndc[2] <= 1.0);
+    }
+}
+
+#[test]
+fn a_ray_through_a_points_projection_passes_through_the_point() {
+    let p = Projection::new(&Camera::default(), WORLD, SCREEN);
+    let point = [250.0, 410.0, 33.0];
+    let (origin, dir) = p.ray(p.project(point).unwrap());
+    let to = city::normalize(city::sub(point, origin));
+    assert!(city::dot(to, dir) > 0.99999);
+}
+
+fn part(block: usize, min: [f32; 3], size: [f32; 3]) -> city::Part {
+    city::Part {
+        min,
+        size,
+        material: city::Material::Plaza,
+        block,
+    }
+}
+
+#[test]
+fn picking_finds_the_nearest_box_along_the_ray() {
+    let parts = [
+        part(0, [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+        part(1, [20.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+    ];
+    let along_x = city::pick(&parts, [-5.0, 5.0, 5.0], [1.0, 0.0, 0.0]);
+    assert_eq!(along_x, Some((0, 5.0)));
+    let back = city::pick(&parts, [40.0, 5.0, 5.0], [-1.0, 0.0, 0.0]);
+    assert_eq!(back, Some((1, 10.0)));
+    assert_eq!(city::pick(&parts, [5.0, 5.0, 20.0], [0.0, 0.0, 1.0]), None);
+    assert_eq!(
+        city::pick(&parts, [15.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        None
+    );
+}
+
+fn tower(rect: Rect, height: f32, district: city::District) -> city::Block {
+    city::Block {
+        item: Item::Node(Tree::ROOT),
+        rect,
+        z: 0.0,
+        height,
+        shape: Shape::Tower,
+        files: 1,
+        district,
+        age_days: 0.0,
+        fill: [0, 0, 0],
+        end: 1,
+    }
+}
+
+#[test]
+fn every_part_stands_over_its_block_and_the_city_repeats() {
     let tree = sample();
     let blocks = city_of(&tree, &Hidden::default(), 2);
-    let p = Projection::new(&Camera::default(), WORLD, [0.0, 0.0, 1000.0, 800.0]);
-    let order = city::paint_order(&blocks, &p);
-    let mut seen = order.clone();
-    seen.sort();
-    assert_eq!(seen, (0..blocks.len()).collect::<Vec<_>>());
-    let pos = |i| order.iter().position(|&o| o == i).unwrap();
+    let parts = city::massing(&blocks, 800.0);
+    assert_eq!(parts, city::massing(&blocks, 800.0));
+    for p in &parts {
+        let r = blocks[p.block].rect;
+        assert!(p.min[0] >= r.x - 1e-3 && p.min[0] + p.size[0] <= r.x + r.w + 1e-3);
+        assert!(p.min[1] >= r.y - 1e-3 && p.min[1] + p.size[1] <= r.y + r.h + 1e-3);
+        assert!(p.min[2] >= blocks[p.block].z);
+    }
     for (i, b) in blocks.iter().enumerate() {
-        for c in i + 1..b.end {
-            assert!(pos(i) < pos(c));
+        let own: Vec<_> = parts.iter().filter(|p| p.block == i).collect();
+        if b.shape == Shape::Platform {
+            assert_eq!(own.len(), 1);
+            assert_eq!(own[0].top(), b.top());
         }
     }
-    let ground: Vec<usize> = order
-        .iter()
-        .copied()
-        .filter(|&i| blocks[i].z == 0.0)
-        .collect();
-    for w in ground.windows(2) {
-        assert!(p.ground_distance(&blocks[w[0]].rect) >= p.ground_distance(&blocks[w[1]].rect));
+}
+
+#[test]
+fn slender_towers_step_back_and_squat_ones_do_not() {
+    let scale = 1000.0;
+    let floor = scale * city::FLOOR;
+    let body = |b: &city::Block, i| -> Vec<city::Part> {
+        city::massing(std::slice::from_ref(b), scale)
+            .into_iter()
+            .filter(|p| p.material == city::Material::Facade(b.district))
+            .map(|p| city::Part { block: i, ..p })
+            .collect()
+    };
+    let narrow = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 20.0,
+        h: 20.0,
+    };
+    let wide = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 300.0,
+        h: 300.0,
+    };
+    let mut stepped = 0;
+    for seed in 0..8 {
+        let slim = tower(
+            Rect {
+                x: seed as f32,
+                ..narrow
+            },
+            40.0 * floor,
+            city::District::Office,
+        );
+        let tiers = body(&slim, seed);
+        // The body keeps the block's full height, tier on tier.
+        let top = tiers.iter().map(|p| p.top()).fold(0.0, f32::max);
+        assert!((top - slim.height).abs() < 1e-3);
+        if tiers.len() > 1 {
+            stepped += 1;
+            for w in tiers.windows(2) {
+                assert!(w[1].size[0] * w[1].size[1] < w[0].size[0] * w[0].size[1]);
+                assert_eq!(w[1].min[2], w[0].top());
+            }
+        }
     }
+    assert!(stepped >= 4, "most slender towers step back");
+    let squat = tower(wide, 8.0 * floor, city::District::Office);
+    assert_eq!(body(&squat, 0).len(), 1);
+    let shed = tower(narrow, 40.0 * floor, city::District::Warehouse);
+    assert_eq!(body(&shed, 0).len(), 1);
+}
+
+#[test]
+fn towers_of_every_height_build_without_gaps() {
+    let scale = 1000.0;
+    let floor = scale * city::FLOOR;
+    for tenth in 0..400 {
+        let height = floor * (1.0 + tenth as f32 / 10.0);
+        for (seed, side) in [(0, 2.0), (1, 5.0), (2, 9.0), (3, 30.0)] {
+            let mut b = tower(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: side,
+                    h: side,
+                },
+                height,
+                city::District::Residential,
+            );
+            b.end = seed;
+            let blocks: Vec<_> = (0..=seed).map(|_| b.clone()).collect();
+            let parts = city::massing(&blocks, scale);
+            let body: Vec<_> = parts
+                .iter()
+                .filter(|p| p.block == seed && p.material == city::Material::Facade(b.district))
+                .collect();
+            let top = body.iter().map(|p| p.top()).fold(0.0, f32::max);
+            assert!((top - height).abs() < 1e-3, "height {height}, side {side}");
+            assert!(
+                body.iter().all(|p| p.size[2] > 0.0),
+                "height {height}, side {side}"
+            );
+        }
+    }
+}
+
+fn city_at(tree: &Tree, root: lightdisks::tree::NodeId) -> (Vec<city::Block>, Vec<city::Part>) {
+    let hidden = Hidden::default();
+    let tiles = folders(tree, &hidden, root, WORLD, 2, 1.0);
+    let fills = vec![[100, 100, 100]; tiles.len()];
+    let stats = city::stats(tree, &hidden);
+    let blocks = city::build(tree, &stats, &tiles, &fills, 800.0, 0);
+    let parts = city::massing(&blocks, 800.0);
+    (blocks, parts)
+}
+
+fn aspect(r: Rect) -> f32 {
+    r.w / r.h
+}
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-2
+}
+
+fn same_volume(a: &city::Block, b: &city::Block) -> bool {
+    close(a.rect.x, b.rect.x)
+        && close(a.rect.y, b.rect.y)
+        && close(a.rect.w, b.rect.w)
+        && close(a.rect.h, b.rect.h)
+        && close(a.z, b.z)
+        && close(a.height, b.height)
+}
+
+#[test]
+fn zooming_in_ends_on_the_new_city_with_the_rest_flat() {
+    let tree = sample();
+    let big = id(&tree, "big");
+    let (old, old_parts) = city_at(&tree, Tree::ROOT);
+    let (new, new_parts) = city_at(&tree, big);
+    let morph = city::Morph::new(
+        &tree,
+        WORLD,
+        (Tree::ROOT, &old, &old_parts),
+        (big, &new, &new_parts),
+    );
+
+    let (blocks, parts) = morph.at(1.0);
+    for (b, n) in blocks.iter().zip(&new) {
+        assert!(same_volume(b, n), "{:?} ends where the new city has it", b.item);
+    }
+    for b in &blocks[new.len()..] {
+        assert_eq!(b.height, 0.0, "{:?} left the view, so it is flat", b.item);
+    }
+    assert!(
+        blocks[new.len()..].iter().any(|b| b.item == Item::Node(big)),
+        "the zoomed folder's own slab sinks"
+    );
+    for (p, n) in parts.iter().zip(&new_parts) {
+        for a in 0..3 {
+            assert!(close(p.min[a], n.min[a]) && close(p.size[a], n.size[a]));
+        }
+    }
+    assert!(parts[new_parts.len()..].iter().all(|p| p.size[2] == 0.0));
+}
+
+#[test]
+fn zooming_in_starts_from_the_old_city_and_grows_new_detail() {
+    let tree = sample();
+    let big = id(&tree, "big");
+    let (old, old_parts) = city_at(&tree, Tree::ROOT);
+    let (new, new_parts) = city_at(&tree, big);
+    let morph = city::Morph::new(
+        &tree,
+        WORLD,
+        (Tree::ROOT, &old, &old_parts),
+        (big, &new, &new_parts),
+    );
+    let (blocks, _) = morph.at(0.0);
+    for b in &blocks {
+        match old.iter().find(|o| o.item == b.item) {
+            Some(o) => assert!(same_volume(b, o), "{:?} starts where it was", b.item),
+            None => assert_eq!(b.height, 0.0, "{:?} is new, so it starts flat", b.item),
+        }
+    }
+    assert!(
+        blocks.iter().any(|b| !old.iter().any(|o| o.item == b.item)),
+        "zooming in reveals a level the old view did not show"
+    );
+}
+
+#[test]
+fn the_focused_folder_stretches_to_the_view_as_it_moves() {
+    let tree = sample();
+    let big = id(&tree, "big");
+    let (old, old_parts) = city_at(&tree, Tree::ROOT);
+    let (new, new_parts) = city_at(&tree, big);
+    let morph = city::Morph::new(
+        &tree,
+        WORLD,
+        (Tree::ROOT, &old, &old_parts),
+        (big, &new, &new_parts),
+    );
+    let deep = Item::Node(id(&tree, "big/deep"));
+    let footprint = |t: f32| {
+        let (blocks, _) = morph.at(t);
+        blocks.iter().find(|b| b.item == deep).unwrap().rect
+    };
+    let (start, mid, end) = (aspect(footprint(0.0)), aspect(footprint(0.5)), aspect(footprint(1.0)));
+    assert!(!close(start, end), "the layout changes shape: {start} vs {end}");
+    assert!(
+        mid > start.min(end) && mid < start.max(end),
+        "halfway its aspect {mid} lies between {start} and {end}"
+    );
+
+    let big_rect = old.iter().find(|b| b.item == Item::Node(big)).unwrap().rect;
+    let (blocks, _) = morph.at(1.0);
+    let sunk = blocks[new.len()..]
+        .iter()
+        .find(|b| b.item == Item::Node(big))
+        .unwrap()
+        .rect;
+    assert!(
+        close(aspect(sunk), aspect(WORLD)) && !close(aspect(big_rect), aspect(WORLD)),
+        "the folder's footprint grew from {} to the view's {}",
+        aspect(big_rect),
+        aspect(WORLD)
+    );
+}
+
+#[test]
+fn zooming_out_raises_the_parent_around_the_old_view() {
+    let tree = sample();
+    let big = id(&tree, "big");
+    let (old, old_parts) = city_at(&tree, big);
+    let (new, new_parts) = city_at(&tree, Tree::ROOT);
+    let morph = city::Morph::new(
+        &tree,
+        WORLD,
+        (big, &old, &old_parts),
+        (Tree::ROOT, &new, &new_parts),
+    );
+    let (start, _) = morph.at(0.0);
+    let (end, _) = morph.at(1.0);
+    let at = |blocks: &[city::Block], item: Item| blocks.iter().find(|b| b.item == item).unwrap().clone();
+    let slab = Item::Node(big);
+    assert_eq!(at(&start, slab).height, 0.0, "the old root rises from the ground");
+    assert!(close(aspect(at(&start, slab).rect), aspect(WORLD)), "and starts filling the view");
+    assert!(same_volume(&at(&end, slab), &at(&new, slab)));
+    let small = Item::Node(id(&tree, "small"));
+    assert_eq!(at(&start, small).height, 0.0, "a sibling grows in from outside the view");
+    let r = at(&start, small).rect;
+    assert!(
+        r.x >= WORLD.w - 1e-2 || r.y >= WORLD.h - 1e-2 || r.x + r.w <= 1e-2 || r.y + r.h <= 1e-2,
+        "it starts outside the old view: {r:?}"
+    );
+}
+
+#[test]
+fn a_folder_keeps_its_setbacks_under_any_view_root() {
+    let tree = sample();
+    let (blocks, _) = city_at(&tree, Tree::ROOT);
+    let mut b = blocks
+        .iter()
+        .find(|b| b.shape == Shape::Tower && matches!(b.item, Item::Node(_)))
+        .unwrap()
+        .clone();
+    b.height = 800.0 * 0.2;
+    b.rect.w = 40.0;
+    b.rect.h = 40.0;
+    let filler = city::Block {
+        item: Item::Node(Tree::ROOT),
+        ..b.clone()
+    };
+    let alone = city::massing(std::slice::from_ref(&b), 800.0);
+    let second: Vec<_> = city::massing(&[filler, b.clone()], 800.0)
+        .into_iter()
+        .filter(|p| p.block == 1)
+        .map(|p| city::Part { block: 0, ..p })
+        .collect();
+    assert!(alone.len() > 1, "a slender tower steps back");
+    assert_eq!(alone, second);
 }
