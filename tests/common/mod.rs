@@ -2,13 +2,14 @@
 
 use std::path::PathBuf;
 
-use lightdisks::tree::{ExtTable, Kind, Node, NodeId, Tree};
+use lightdisks::tree::{ExtTable, Kind, Node, NodeId, Tree, extension_of};
 
 pub fn node(name: &str, parent: Option<u32>, size: u64, kind: Kind) -> Node {
     Node {
         name: name.into(),
         parent: parent.map(NodeId),
         size,
+        modified: 0,
         kind,
     }
 }
@@ -32,7 +33,6 @@ impl Spec {
 /// children get one contiguous id range.
 pub fn build(spec: Spec) -> Tree {
     let mut exts = ExtTable::default();
-    let ext = exts.intern("bin");
     let mut nodes = Vec::new();
     let mut queue = std::collections::VecDeque::from([(spec, None::<u32>)]);
     let mut next = 1u32;
@@ -52,6 +52,7 @@ pub fn build(spec: Spec) -> Tree {
                 )
             }
             Spec::File(name, _) => {
+                let ext = exts.intern(&extension_of(name));
                 exts.bytes[ext.0 as usize] += size;
                 (name, Kind::File { ext })
             }

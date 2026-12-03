@@ -20,6 +20,8 @@ pub struct Node {
     pub name: Box<str>,
     pub parent: Option<NodeId>,
     pub size: u64,
+    /// Last modification time of the entry itself, in Unix seconds.
+    pub modified: i64,
     pub kind: Kind,
 }
 

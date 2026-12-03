@@ -246,3 +246,23 @@ fn long_unicode_names_survive_intact() {
     );
     assert!(tree.find_child(Tree::ROOT, "a").is_some());
 }
+
+#[test]
+fn records_each_entrys_modification_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sub/old.txt");
+    write(&file, 10);
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    let tree = scan::scan(dir.path(), |_| ControlFlow::Continue(())).unwrap();
+    let sub = tree.find_child(Tree::ROOT, "sub").unwrap();
+    let old = tree.find_child(sub, "old.txt").unwrap();
+    assert_eq!(tree.node(old).modified, 1_000_000_000);
+    let sub_mtime = fs::metadata(dir.path().join("sub")).unwrap().mtime();
+    assert_eq!(tree.node(sub).modified, sub_mtime);
+}

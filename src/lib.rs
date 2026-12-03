@@ -1,4 +1,5 @@
 pub mod app;
+pub mod city;
 pub mod color;
 pub mod hidden;
 pub mod layout;
