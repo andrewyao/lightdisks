@@ -9,6 +9,8 @@ bytesize = "2.7.0"
 eframe = "0.36.2"
 libc = "0.2.189"
 notify = "9"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSDictionary", "NSError", "NSFileManager", "NSString", "NSURL", "NSValue"] }
 rayon = "1.12.0"
 rfd = "0.17.2"
 trash = "5.2.9"

@@ -7,6 +7,7 @@ pub mod render;
 pub mod render3d;
 pub mod scan;
 pub mod tree;
+pub mod volumes;
 pub mod watch;
 
 pub fn human_size(bytes: u64) -> String {

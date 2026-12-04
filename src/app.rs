@@ -21,6 +21,7 @@ use crate::render::{self, Raster};
 use crate::render3d::{self, Scene};
 use crate::scan::{self, Progress, ScanMsg};
 use crate::tree::{NodeId, Tree};
+use crate::volumes::{self, Volume};
 use crate::watch::{self, Watch, WatchMsg};
 
 const MIN_TILE_PX: f32 = 2.0;
@@ -72,6 +73,8 @@ pub struct Model {
     transition: Option<Transition>,
     /// Deletions on disk; `None` when watching could not start.
     watch: Option<Watch>,
+    /// Where the disk holding the scan is mounted, to find it in `App::volumes`.
+    disk: Option<PathBuf>,
 }
 
 /// The city moving to a new view root. `start` is in egui seconds.
@@ -118,18 +121,27 @@ enum Drawn {
 
 pub struct App {
     phase: Phase,
+    /// Mounted disks, kept fresh by `volumes_rx`.
+    volumes: Vec<Volume>,
+    volumes_rx: Receiver<Vec<Volume>>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
-        let phase = match path.or_else(pick_folder) {
+        // Without a folder, the start screen offers the disks and a folder picker.
+        let phase = match path {
             Some(path) => start_scan(&cc.egui_ctx, path),
             None => Phase::Picking,
         };
         if let Some(state) = &cc.wgpu_render_state {
             render3d::install(state);
         }
-        App { phase }
+        let ctx = cc.egui_ctx.clone();
+        App {
+            phase,
+            volumes: Vec::new(),
+            volumes_rx: volumes::spawn(move || ctx.request_repaint()),
+        }
     }
 
     fn poll_scan(&mut self) {
@@ -187,6 +199,9 @@ fn start_scan(ctx: &egui::Context, root: PathBuf) -> Phase {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_scan();
+        if let Some(latest) = self.volumes_rx.try_iter().last() {
+            self.volumes = latest;
+        }
         if let Phase::Ready(model) = &mut self.phase {
             model.poll_watch();
         }
@@ -205,7 +220,7 @@ impl eframe::App for App {
         });
 
         if let Phase::Ready(model) = &mut self.phase {
-            egui::Panel::bottom("status").show(ui, |ui| model.status(ui));
+            egui::Panel::bottom("status").show(ui, |ui| model.status(ui, &self.volumes));
             egui::Panel::right("legend")
                 .resizable(false)
                 .show(ui, |ui| {
@@ -222,11 +237,10 @@ impl eframe::App for App {
                 });
         }
 
+        let mut scan_disk = None;
         egui::CentralPanel::default().show(ui, |ui| match &mut self.phase {
             Phase::Picking => {
-                ui.centered_and_justified(|ui| {
-                    open |= ui.button("Choose a folder to scan…").clicked();
-                });
+                (scan_disk, open) = start_screen(ui, &self.volumes, None, open);
             }
             Phase::Scanning { root, progress, .. } => {
                 if scanning(ui, root, progress) {
@@ -235,13 +249,12 @@ impl eframe::App for App {
             }
             Phase::Ready(model) => model.treemap(ui),
             Phase::Failed(error) => {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(format!("Scan failed: {error}")).color(Color32::LIGHT_RED),
-                    );
-                });
+                (scan_disk, open) = start_screen(ui, &self.volumes, Some(error), open);
             }
         });
+        if let Some(path) = scan_disk {
+            self.phase = start_scan(ui.ctx(), path);
+        }
 
         if let Phase::Ready(model) = &mut self.phase {
             model.trash_dialog(ui.ctx());
@@ -251,6 +264,95 @@ impl eframe::App for App {
             self.phase = start_scan(ui.ctx(), path);
         }
     }
+}
+
+/// The disks with their free space, each with a Scan button, and a folder
+/// picker below. Returns the disk to scan, if one was clicked, and whether to
+/// open the folder picker.
+fn start_screen(
+    ui: &mut egui::Ui,
+    disks: &[Volume],
+    error: Option<&str>,
+    open: bool,
+) -> (Option<PathBuf>, bool) {
+    let mut scan = None;
+    let mut open = open;
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() / 4.0);
+        if let Some(error) = error {
+            ui.label(RichText::new(format!("Scan failed: {error}")).color(Color32::LIGHT_RED));
+            ui.add_space(12.0);
+        }
+        ui.heading("Disks");
+        ui.add_space(8.0);
+        for disk in disks {
+            if disk_card(ui, disk) {
+                scan = Some(disk.path.clone());
+            }
+            ui.add_space(8.0);
+        }
+        if disks.is_empty() {
+            ui.label(RichText::new("Reading disks…").weak());
+        }
+        ui.add_space(16.0);
+        open |= ui.button("Choose a folder to scan…").clicked();
+    });
+    (scan, open)
+}
+
+/// Width of a disk's card on the start screen.
+const DISK_CARD_W: f32 = 420.0;
+
+/// One disk as a card: name and Scan button, a bar of how full it is, and
+/// its free space. Returns true when Scan is clicked.
+fn disk_card(ui: &mut egui::Ui, disk: &Volume) -> bool {
+    let used = disk.total.saturating_sub(disk.free) as f32 / disk.total.max(1) as f32;
+    let fill = match used {
+        u if u >= 0.9 => Color32::from_rgb(0xe0, 0x4f, 0x4f),
+        u if u >= 0.8 => Color32::from_rgb(0xe8, 0xa3, 0x3d),
+        _ => ui.visuals().selection.bg_fill,
+    };
+    let mut clicked = false;
+    // A fixed-size allocation is centered by the enclosing centered layout,
+    // and its left-to-right content stays aligned inside it.
+    ui.allocate_ui_with_layout(
+        Vec2::new(DISK_CARD_W, 0.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            egui::Frame::group(ui.style())
+                .inner_margin(12.0)
+                .corner_radius(8.0)
+                .show(ui, |ui| {
+                    ui.set_width(DISK_CARD_W - 26.0);
+                    ui.horizontal(|ui| {
+                        let name = match disk.removable {
+                            true => format!("{}  ⏏", disk.name),
+                            false => disk.name.clone(),
+                        };
+                        ui.label(RichText::new(name).strong().size(15.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            clicked = ui.button("Scan").clicked();
+                        });
+                    });
+                    ui.add(
+                        egui::ProgressBar::new(used)
+                            .desired_height(10.0)
+                            .fill(fill),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{} free of {}",
+                            human_size(disk.free),
+                            human_size(disk.total)
+                        ));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{:.0}% used", used * 100.0)).weak());
+                        });
+                    });
+                });
+        },
+    );
+    clicked
 }
 
 /// Returns true when the user cancels.
@@ -281,7 +383,9 @@ impl Model {
             Ok(w) => (Some(w), None),
             Err(e) => (None, Some(e)),
         };
+        let disk = volumes::containing(&tree.root_path).map(|v| v.path);
         Model {
+            disk,
             palette: Palette::new(&tree.exts),
             tree,
             root: Tree::ROOT,
@@ -413,8 +517,25 @@ impl Model {
         }
     }
 
-    fn status(&self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+    fn status(&self, ui: &mut egui::Ui, volumes: &[Volume]) {
+        // Laid out right to left first so the truncating path can't push it off.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let disk = self
+                .disk
+                .as_ref()
+                .and_then(|d| volumes.iter().find(|v| &v.path == d));
+            if let Some(disk) = disk {
+                ui.label(format!("{}: {} free", disk.name, human_size(disk.free)));
+                ui.separator();
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                self.status_left(ui)
+            });
+        });
+    }
+
+    fn status_left(&self, ui: &mut egui::Ui) {
+        {
             if let Some(notice) = &self.notice {
                 ui.label(RichText::new(notice).color(Color32::LIGHT_RED));
                 ui.separator();
@@ -444,7 +565,7 @@ impl Model {
                     ));
                 }
             }
-        });
+        }
     }
 
     fn legend(&self, ui: &mut egui::Ui) {
