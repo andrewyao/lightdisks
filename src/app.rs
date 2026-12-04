@@ -21,6 +21,7 @@ use crate::render::{self, Raster};
 use crate::render3d::{self, Scene};
 use crate::scan::{self, Progress, ScanMsg};
 use crate::tree::{NodeId, Tree};
+use crate::watch::{self, Watch, WatchMsg};
 
 const MIN_TILE_PX: f32 = 2.0;
 const MIN_FOLDER_PT: f32 = 3.0;
@@ -46,6 +47,8 @@ pub enum Phase {
         root: PathBuf,
         rx: Receiver<ScanMsg>,
         progress: Progress,
+        /// Started with the scan so deletions during it are not missed.
+        watch: Result<Watch, String>,
     },
     Ready(Box<Model>),
     Failed(String),
@@ -67,6 +70,8 @@ pub struct Model {
     layout: Option<LayoutCache>,
     camera: Camera,
     transition: Option<Transition>,
+    /// Deletions on disk; `None` when watching could not start.
+    watch: Option<Watch>,
 }
 
 /// The city moving to a new view root. `start` is in egui seconds.
@@ -128,14 +133,21 @@ impl App {
     }
 
     fn poll_scan(&mut self) {
-        let Phase::Scanning { rx, progress, .. } = &mut self.phase else {
+        let Phase::Scanning {
+            rx,
+            progress,
+            watch,
+            ..
+        } = &mut self.phase
+        else {
             return;
         };
         loop {
             match rx.try_recv() {
                 Ok(ScanMsg::Progress(p)) => *progress = p,
                 Ok(ScanMsg::Done(tree)) => {
-                    self.phase = Phase::Ready(Box::new(Model::new(tree)));
+                    let watch = std::mem::replace(watch, Err(String::new()));
+                    self.phase = Phase::Ready(Box::new(Model::new(tree, watch)));
                     return;
                 }
                 Ok(ScanMsg::Failed(e)) => {
@@ -159,18 +171,25 @@ fn pick_folder() -> Option<PathBuf> {
 }
 
 fn start_scan(ctx: &egui::Context, root: PathBuf) -> Phase {
+    let repaint = ctx.clone();
+    let watch = watch::spawn(&root, move || repaint.request_repaint())
+        .map_err(|e| format!("Not watching for deletions: {e}"));
     let ctx = ctx.clone();
     let rx = scan::spawn(root.clone(), move || ctx.request_repaint());
     Phase::Scanning {
         root,
         rx,
         progress: Progress::default(),
+        watch,
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_scan();
+        if let Phase::Ready(model) = &mut self.phase {
+            model.poll_watch();
+        }
         let mut open = false;
 
         egui::Panel::top("toolbar").show(ui, |ui| {
@@ -257,7 +276,11 @@ fn scanning(ui: &mut egui::Ui, root: &std::path::Path, progress: &Progress) -> b
 }
 
 impl Model {
-    fn new(tree: Tree) -> Self {
+    fn new(tree: Tree, watch: Result<Watch, String>) -> Self {
+        let (watch, notice) = match watch {
+            Ok(w) => (Some(w), None),
+            Err(e) => (None, Some(e)),
+        };
         Model {
             palette: Palette::new(&tree.exts),
             tree,
@@ -269,13 +292,68 @@ impl Model {
             selected: None,
             hovered: None,
             confirm_trash: None,
-            notice: None,
+            notice,
             hidden: Hidden::default(),
             revision: 0,
             layout: None,
             camera: Camera::default(),
             transition: None,
+            watch,
         }
+    }
+
+    /// Applies deletions the watcher has seen on disk.
+    fn poll_watch(&mut self) {
+        let Some(watch) = &self.watch else {
+            return;
+        };
+        let mut gone = Vec::new();
+        loop {
+            match watch.rx.try_recv() {
+                Ok(WatchMsg::Gone(paths)) => {
+                    gone.extend(paths.iter().filter_map(|p| self.tree.lookup(p)));
+                }
+                Ok(WatchMsg::Overflow) => {
+                    self.notice =
+                        Some("Some changes on disk may have been missed; reopen to rescan".into());
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.watch = None;
+                    break;
+                }
+            }
+        }
+        if !gone.is_empty() {
+            self.forget(&gone);
+        }
+    }
+
+    /// Drops nodes deleted from disk from the tree and from everything that
+    /// points into it.
+    fn forget(&mut self, ids: &[NodeId]) {
+        for &id in ids {
+            self.tree.remove(id);
+        }
+        self.hidden.sync(&self.tree);
+        self.revision += 1;
+        let tree = &self.tree;
+        let exists = |id: NodeId| tree.ancestors(id).all(|a| tree.node(a).size > 0);
+        // A deleted view root gives way to its nearest surviving ancestor.
+        self.root = tree
+            .ancestors(self.root)
+            .find(|&a| exists(a))
+            .unwrap_or(Tree::ROOT);
+        self.confirm_trash = self.confirm_trash.filter(|&id| exists(id));
+        self.hovered = None;
+        self.selected = self.selected.and_then(|sel| match sel {
+            _ if !exists(sel.node()) => None,
+            // A deleted file shrinks its folder's (files) tile.
+            Item::Files { dir, .. } => layout::items(tree, &self.hidden, dir)
+                .into_iter()
+                .find_map(|(item, _)| matches!(item, Item::Files { .. }).then_some(item)),
+            Item::Node(_) => Some(sel),
+        });
     }
 
     fn view_controls(&mut self, ui: &mut egui::Ui) {
@@ -853,17 +931,7 @@ impl Model {
         self.confirm_trash = None;
         match trash::delete(&path) {
             Ok(()) => {
-                self.tree.remove(target);
-                self.hidden.sync(&self.tree);
-                self.revision += 1;
-                self.selected = self.selected.and_then(|sel| match sel {
-                    _ if self.tree.is_within(sel.node(), target) => None,
-                    // Trashing a file shrinks its folder's (files) tile.
-                    Item::Files { dir, .. } => layout::items(&self.tree, &self.hidden, dir)
-                        .into_iter()
-                        .find_map(|(item, _)| matches!(item, Item::Files { .. }).then_some(item)),
-                    Item::Node(_) => Some(sel),
-                });
+                self.forget(&[target]);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(format!("Could not move to Trash: {e}")),

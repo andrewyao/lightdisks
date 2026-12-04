@@ -127,16 +127,28 @@ impl Tree {
         self.children(id).find(|&c| &*self.node(c).name == name)
     }
 
+    /// The node at `path`, if it lies under `root_path` and was scanned.
+    pub fn lookup(&self, path: &Path) -> Option<NodeId> {
+        let rel = path.strip_prefix(&self.root_path).ok()?;
+        rel.iter()
+            .try_fold(Self::ROOT, |dir, name| self.find_child(dir, name.to_str()?))
+    }
+
     /// Forget a subtree that no longer exists on disk: its bytes leave every
     /// ancestor and the extension totals, and a zero size keeps it out of layout.
+    /// Removed subtrees are zero at their top, so removing anything inside one
+    /// again, or an ancestor of one, counts each byte once.
     pub fn remove(&mut self, id: NodeId) {
         let size = self.node(id).size;
-        if size == 0 {
+        if size == 0 || self.ancestors(id).any(|a| self.node(a).size == 0) {
             return;
         }
         let mut stack = vec![id];
         while let Some(n) = stack.pop() {
             let node = &self.nodes[n.0 as usize];
+            if node.size == 0 {
+                continue;
+            }
             match &node.kind {
                 Kind::File { ext } => self.exts.bytes[ext.0 as usize] -= node.size,
                 Kind::Dir { children } => stack.extend(children.clone().map(NodeId)),
