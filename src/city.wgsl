@@ -1,28 +1,21 @@
 // The city at dusk: sky, ground and buildings, lit by a low sun, written to a
 // linear HDR target that post.wgsl tonemaps.
 
-struct Frame {
-    view_proj: mat4x4<f32>,
-    sun_view_proj: mat4x4<f32>,
-    // xyz: the eye. w: the city's width, which every length is a share of.
-    eye: vec4<f32>,
-    // xyz: toward the sun. w: floor height.
-    sun: vec4<f32>,
-    // View axes scaled to NDC; see `Projection::axes`.
-    cam_right: vec4<f32>,
-    cam_up: vec4<f32>,
-    cam_fwd: vec4<f32>,
-    // The city's footprint: x0, y0, x1, y1.
-    world: vec4<f32>,
-    // x: hovered block + 1, y: selected block + 1; 0 for none.
-    pick: vec4<u32>,
-};
-
-@group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
+// See `StreetMap`: distance to the kerb over the street's width, the
+// street's width over the widest, junction, zebra crossing.
+@group(1) @binding(2) var street_map: texture_2d<f32>;
+@group(1) @binding(3) var street_sampler: sampler;
+// Open sky seen from each pixel; see ssao.wgsl.
+@group(1) @binding(4) var ao_map: texture_2d<f32>;
 
 const GROUND: u32 = 7u;
+const EQUIPMENT: u32 = 8u;
+const MAST: u32 = 9u;
+// Set in an instance's material when the part stands on its block's floor,
+// so its walls start at the street.
+const AT_STREET: u32 = 16u;
 const NO_BLOCK: u32 = 0xffffffffu;
 
 const SUN_COLOR: vec3<f32> = vec3<f32>(1.0, 0.58, 0.30);
@@ -276,6 +269,8 @@ struct Grid {
     // 1 where bays are still large enough on screen to show; 0 where they
     // blur into their average.
     detail: f32,
+    // A bay's width and height in world units.
+    pitch: vec2<f32>,
 };
 
 fn grid(w: Wall, bay: vec2<f32>) -> Grid {
@@ -284,7 +279,7 @@ fn grid(w: Wall, bay: vec2<f32>) -> Grid {
     let p = w.uv / pitch;
     let aa = w.aa / pitch;
     let detail = 1.0 - smoothstep(0.12, 0.35, max(aa.x, aa.y));
-    return Grid(fract(p), min(floor(p), count - 1.0), aa, detail);
+    return Grid(fract(p), min(floor(p), count - 1.0), aa, detail, pitch);
 }
 
 // Light in a bay's window. Real buildings light up by the floor and in runs
@@ -300,6 +295,37 @@ fn lit_window(w: Wall, g: Grid, share: f32, warm: vec3<f32>) -> vec3<f32> {
     let level = 0.55 + 0.9 * fract(r * 17.3);
     let tint = mix(warm, COOL_WINDOW, step(0.85, fract(r * 41.7)) * 0.6);
     return tint * level * 2.4;
+}
+
+// The lit room behind a pane spanning `lo..hi` of its bay: the view ray is
+// followed into a box as wide and tall as the pane and nearly as deep, and
+// whichever of its walls, floor or ceiling the ray meets is lit by `glow`.
+// Some windows have their curtains drawn.
+fn room(w: Wall, g: Grid, lo: vec2<f32>, hi: vec2<f32>, glow: vec3<f32>, view: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let pane = (hi - lo) * g.pitch;
+    let q = clamp((g.at - lo) / (hi - lo), vec2<f32>(0.001), vec2<f32>(0.999));
+    let along = cross(vec3<f32>(0.0, 0.0, 1.0), n);
+    var dir = vec3<f32>(dot(view, along) / pane.x, view.z / pane.y, max(dot(view, -n), 1e-4) / (pane.x * 0.9));
+    dir = select(dir, vec3<f32>(1e-5), abs(dir) < vec3<f32>(1e-5));
+    let tx = select(-q.x, 1.0 - q.x, dir.x > 0.0) / dir.x;
+    let ty = select(-q.y, 1.0 - q.y, dir.y > 0.0) / dir.y;
+    let tz = 1.0 / dir.z;
+    let t = min(min(tx, ty), tz);
+    let depth = t * dir.z;
+    var shade = 0.6;
+    if (t == tz) {
+        // The back wall, with a darker band of furniture along its foot.
+        let hy = q.y + dir.y * t;
+        shade = 0.95 - 0.35 * (1.0 - smoothstep(0.25, 0.32, hy));
+    } else if (t == ty) {
+        // A lamp-lit ceiling, a dim floor.
+        shade = select(0.4, 1.25, dir.y > 0.0);
+    }
+    shade *= mix(1.0, 0.65, depth);
+    let r = cell_rand(w.block, w.face + 31u, g.cell);
+    let drawn = step(r, 0.22);
+    let curtain = 0.7 + 0.15 * step(0.5, fract(q.x * 9.0 + r * 5.0));
+    return glow * mix(mix(shade, curtain, drawn), 0.8, 1.0 - g.detail);
 }
 
 fn window_glass(view: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
@@ -318,7 +344,7 @@ fn punched(base: vec3<f32>, w: Wall, bay: vec2<f32>, lo: vec2<f32>, hi: vec2<f32
     // Far off, a bay is its average: wall with a share of window.
     let far = (1.0 - g.detail) * open;
     var s = matte(base * (1.0 - m - far * 0.8));
-    s.emission = (glass * 0.4) * (m + far) + glow * (m + far * 0.85);
+    s.emission = (glass * 0.4) * (m + far) + room(w, g, lo, hi, glow, view, n) * m + glow * far * 0.85;
     // A sill under each window catches the light.
     let sill = rect_mask(g.at, vec2<f32>(lo.x - 0.04, lo.y - 0.06), vec2<f32>(hi.x + 0.04, lo.y), g.aa) * g.detail;
     s.albedo = mix(s.albedo, base * 1.5 + 0.05, sill * 0.7);
@@ -342,7 +368,8 @@ fn office(w: Wall, floor_h: f32, view: vec3<f32>, n: vec3<f32>) -> Surface {
     var s = Surface(frame_col, vec3<f32>(0.0), 0.0, 0.0);
     let pane = (1.0 - spandrel) * (1.0 - mullion);
     s.albedo = mix(frame_col, vec3<f32>(0.10, 0.13, 0.16), spandrel);
-    s.emission = glass * (pane + (1.0 - g.detail) * 0.75) + glow * (pane + (1.0 - g.detail) * 0.7) * (1.0 - fresnel * 0.6);
+    let lit = room(w, g, vec2<f32>(0.03, 0.16), vec2<f32>(0.97, 1.0), glow, view, n) * pane + glow * (1.0 - g.detail) * 0.7;
+    s.emission = glass * (pane + (1.0 - g.detail) * 0.75) + lit * (1.0 - fresnel * 0.6);
     s.mirror = pane;
     s.gloss = 400.0;
     return s;
@@ -377,7 +404,8 @@ fn mixed(w: Wall, floor_h: f32, tone: f32, view: vec3<f32>, n: vec3<f32>) -> Sur
     let m = band * (1.0 - mullion * 0.8) * g.detail;
     let far = (1.0 - g.detail) * 0.38;
     var s = matte(concrete * (1.0 - m - far * 0.8));
-    s.emission = window_glass(view, n) * 0.5 * (m + far) + lit_window(w, g, 0.28, WARM_WINDOW) * (m + far * 0.85);
+    let glow = lit_window(w, g, 0.28, WARM_WINDOW);
+    s.emission = window_glass(view, n) * 0.5 * (m + far) + room(w, g, vec2<f32>(0.04, 0.36), vec2<f32>(0.96, 0.78), glow, view, n) * m + glow * far * 0.85;
     s.mirror = m * 0.5;
     s.gloss = 120.0 * m;
     return s;
@@ -445,6 +473,90 @@ fn entertainment(w: Wall, floor_h: f32, tone: f32, view: vec3<f32>, n: vec3<f32>
     return s;
 }
 
+// The ground floor of a street-level part: tall shop windows lit from
+// within, a pier between each, and an awning in the folder's colour above.
+fn storefront(upper: Surface, w: Wall, floor_h: f32, tint: vec3<f32>, view: vec3<f32>, n: vec3<f32>) -> Surface {
+    let shop_h = floor_h * 1.25;
+    if (w.uv.y > shop_h + w.aa.y) {
+        return upper;
+    }
+    let g = grid(Wall(w.uv, vec2<f32>(w.size.x, shop_h), w.aa, w.face, w.block), vec2<f32>(floor_h * 1.7, shop_h));
+    let glass = rect_mask(g.at, vec2<f32>(0.08, 0.06), vec2<f32>(0.92, 0.74), g.aa);
+    let awning = rect_mask(g.at, vec2<f32>(0.04, 0.78), vec2<f32>(0.96, 0.9), g.aa);
+    let open = step(0.3, cell_rand(w.block, w.face + 21u, g.cell));
+    let warmth = mix(WARM_WINDOW, vec3<f32>(1.0, 0.9, 0.75), cell_rand(w.block, w.face + 23u, g.cell));
+    let pier = vec3<f32>(0.16, 0.15, 0.14);
+    var s = matte(mix(pier, tint * 0.6 + 0.04, awning));
+    s.albedo *= 1.0 - glass;
+    let shop = room(w, g, vec2<f32>(0.08, 0.06), vec2<f32>(0.92, 0.74), warmth * (1.1 * open + 0.04), view, n);
+    s.emission = window_glass(view, n) * 0.5 * glass + shop * glass;
+    s.mirror = glass * 0.5;
+    s.gloss = 200.0 * glass;
+    // Far off, the shop row is its average, so it doesn't sparkle.
+    let far = 1.0 - g.detail;
+    s.albedo = mix(s.albedo, pier * 0.6, far);
+    s.emission = mix(s.emission, warmth * 0.45, far);
+    // Shops stop at the shop line.
+    let below = 1.0 - smoothstep(shop_h - w.aa.y, shop_h + w.aa.y, w.uv.y);
+    return Surface(
+        mix(upper.albedo, s.albedo, below),
+        mix(upper.emission, s.emission, below),
+        mix(upper.mirror, s.mirror, below),
+        mix(upper.gloss, s.gloss, below),
+    );
+}
+
+// Roof machinery. Its proportions say what it is: a tall narrow box is a
+// timber water tank, a squat one an air handler, the rest a stair or lift
+// penthouse.
+fn equipment(local: vec3<f32>, size: vec3<f32>, is_roof: bool, wall: Wall, floor_h: f32, tone: f32) -> Surface {
+    let aa = wall.aa;
+    if (size.z > max(size.x, size.y) * 1.2) {
+        let wood = vec3<f32>(0.22, 0.14, 0.09) * tone;
+        if (is_roof) {
+            return matte(wood * 0.7);
+        }
+        let stave = 0.9 + 0.1 * step(0.5, fract(wall.uv.x / (floor_h * 0.12)));
+        let hoop_at = fract(wall.uv.y / (size.z / 4.0));
+        let hoop = 1.0 - rect_mask(vec2<f32>(0.5, hoop_at), vec2<f32>(0.0, 0.05), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, aa.y / (size.z / 4.0)));
+        return matte(mix(wood * stave, vec3<f32>(0.08), hoop));
+    }
+    let metal = vec3<f32>(0.40, 0.41, 0.42) * tone;
+    if (size.z < floor_h * 0.7) {
+        var s = matte(metal);
+        s.gloss = 40.0;
+        if (is_roof) {
+            // A fan grille in the lid.
+            let c = local.xy - size.xy * 0.5;
+            let r = min(size.x, size.y) * 0.32;
+            let fan = 1.0 - smoothstep(r - aa.x, r + aa.x, length(c));
+            s.albedo = mix(metal, vec3<f32>(0.05), fan);
+        } else {
+            // Louvres along the sides.
+            let louvre = step(0.5, fract(wall.uv.y / (floor_h * 0.06)));
+            s.albedo *= 0.8 + 0.2 * louvre;
+        }
+        return s;
+    }
+    let concrete = vec3<f32>(0.36, 0.35, 0.33) * tone;
+    if (is_roof) {
+        return matte(concrete * 0.8);
+    }
+    var s = matte(concrete);
+    // One steel door per penthouse, on its first face.
+    let door = rect_mask(wall.uv, vec2<f32>(wall.size.x * 0.4, 0.0), vec2<f32>(wall.size.x * 0.4 + floor_h * 0.35, floor_h * 0.7), aa) * step(f32(wall.face), 0.5);
+    s.albedo = mix(s.albedo, vec3<f32>(0.12, 0.13, 0.14), door);
+    return s;
+}
+
+// A steel spire with an aircraft warning light at its tip.
+fn mast(local: vec3<f32>, size: vec3<f32>) -> Surface {
+    var s = matte(vec3<f32>(0.12, 0.12, 0.13));
+    s.gloss = 80.0;
+    s.emission = vec3<f32>(6.0, 0.25, 0.15) * step(size.z * 0.96, local.z);
+    return s;
+}
+
 // A flat roof: gravel or membrane, edged by a parapet.
 fn roof(base: vec3<f32>, local: vec2<f32>, size: vec2<f32>, aa: vec2<f32>, floor_h: f32, block: u32) -> Surface {
     let edge = min(min(local.x, size.x - local.x), min(local.y, size.y - local.y));
@@ -458,14 +570,93 @@ fn roof(base: vec3<f32>, local: vec2<f32>, size: vec2<f32>, aa: vec2<f32>, floor
     return matte(col);
 }
 
-fn ground(world: vec3<f32>, aa: vec2<f32>) -> Surface {
+// A street at `world`, read from the street map: asphalt with a faint wet
+// sheen, a pavement along each kerb with lamps whose light pools on the
+// road, a line down the middle and zebra crossings at the junctions.
+fn street(world: vec3<f32>, aa: vec2<f32>, view: vec3<f32>) -> Surface {
+    let floor_h = frame.sun.w;
+    let w = frame.world;
+    let uv = (world.xy - w.xy) / (w.zw - w.xy);
+    let m = textureSampleLevel(street_map, street_sampler, uv, 0.0);
+    let dims = vec2<f32>(textureDimensions(street_map));
+    let flags = textureLoad(street_map, vec2<i32>(clamp(uv * dims, vec2<f32>(0.0), dims - 1.0)), 0);
+    let width = m.y * frame.streets.y;
+    let d = m.x * width;
+    let px = max(max(aa.x, aa.y), 1e-6);
+    let show = frame.streets.x;
+
+    let grain = value_noise(world.xy / (floor_h * 0.35)) * 0.6 + value_noise(world.xy / (floor_h * 0.08)) * 0.4;
+    var s = matte(vec3<f32>(0.032, 0.033, 0.037) * (0.75 + 0.5 * grain));
+    let n = vec3<f32>(0.0, 0.0, 1.0);
+    let fresnel = pow(1.0 - max(dot(-view, n), 0.0), 5.0);
+    s.emission = sky(reflect(view, n)) * (0.02 + 0.25 * fresnel) * (0.6 + 0.4 * grain);
+    s.gloss = 60.0;
+    s.mirror = 0.1;
+    if (width <= 0.0) {
+        return s;
+    }
+    // How well this street's details resolve at this distance.
+    let detail = (1.0 - smoothstep(0.02, 0.08, px / width)) * show;
+
+    // Which way the street runs: across the steepest rise in kerb distance.
+    let texel = 1.0 / dims;
+    let gx = textureSampleLevel(street_map, street_sampler, uv + vec2<f32>(texel.x, 0.0), 0.0).x - textureSampleLevel(street_map, street_sampler, uv - vec2<f32>(texel.x, 0.0), 0.0).x;
+    let gy = textureSampleLevel(street_map, street_sampler, uv + vec2<f32>(0.0, texel.y), 0.0).x - textureSampleLevel(street_map, street_sampler, uv - vec2<f32>(0.0, texel.y), 0.0).x;
+    let along = select(world.x, world.y, abs(gx) > abs(gy));
+    let crossing = max(flags.z, step(0.25, flags.w));
+
+    // Pavement and kerb.
+    let walk = min(0.2 * width, floor_h * 0.9);
+    let on_walk = (1.0 - smoothstep(walk - px, walk + px, d)) * detail;
+    let slab = floor_h * 0.35;
+    let joint = (1.0 - rect_mask(fract(world.xy / slab), vec2<f32>(0.05), vec2<f32>(0.95), aa / slab)) * (1.0 - smoothstep(0.1, 0.35, px / slab));
+    let paving = vec3<f32>(0.15, 0.145, 0.14) * (0.85 + 0.3 * grain) * (1.0 - joint * 0.3);
+    s.albedo = mix(s.albedo, paving, on_walk);
+    s.emission *= 1.0 - on_walk * 0.7;
+    let kerb = (1.0 - smoothstep(0.0, px * 1.5 + floor_h * 0.03, abs(d - walk))) * detail;
+    s.albedo = mix(s.albedo, vec3<f32>(0.32, 0.31, 0.29), kerb);
+
+    // The middle line: solid yellow on the widest streets, dashed white on
+    // the rest.
+    let line_w = max(width * 0.012, px * 0.75);
+    let middle = smoothstep(width * 0.5 - line_w - px, width * 0.5 - line_w + px, d) * (1.0 - crossing) * detail;
+    let widest = step(0.99, m.y);
+    let dash = mix(step(0.45, fract(along / (floor_h * 1.4))), 1.0, widest);
+    let paint = mix(vec3<f32>(0.55, 0.55, 0.5), vec3<f32>(0.6, 0.42, 0.08), widest);
+    s.albedo = mix(s.albedo, paint, middle * dash * 0.8);
+
+    // Zebra crossings: bars running with the traffic.
+    let zebra_along_x = flags.w > 0.25 && flags.w < 0.75;
+    let bar_at = select(world.x, world.y, zebra_along_x);
+    let bar_pitch = floor_h * 0.22;
+    let bars = step(0.5, fract(bar_at / bar_pitch)) * (1.0 - smoothstep(0.2, 0.45, px / bar_pitch));
+    let zebra = step(0.25, flags.w) * (1.0 - on_walk) * bars * detail;
+    s.albedo = mix(s.albedo, vec3<f32>(0.5, 0.5, 0.48), zebra * 0.85);
+
+    // Street lamps along the kerb, every few floors, lighting a pool round
+    // their foot.
+    let spacing = floor_h * 4.0;
+    let lamp_along = (fract(along / spacing) - 0.5) * spacing;
+    let lamp_across = d - walk * 0.7;
+    let r2 = (lamp_along * lamp_along + lamp_across * lamp_across) / (floor_h * floor_h);
+    let lamps = (1.0 - crossing) * show * (1.0 - smoothstep(0.05, 0.2, px / width));
+    let pool = exp(-r2 * 2.5) * lamps;
+    let bulb_r2 = 0.002 + px * px / (floor_h * floor_h);
+    let bulb = (1.0 - smoothstep(bulb_r2, bulb_r2 * 2.0, r2)) * lamps;
+    s.emission += vec3<f32>(1.0, 0.72, 0.42) * (s.albedo * 2.5 * pool + 2.5 * bulb);
+    return s;
+}
+
+fn ground(world: vec3<f32>, aa: vec2<f32>, view: vec3<f32>) -> Surface {
     let w = frame.world;
     let scale = frame.eye.w;
     let inside = world.x > w.x && world.x < w.z && world.y > w.y && world.y < w.w;
     let p = world.xy / (scale * 0.004);
     var col = vec3<f32>(0.045, 0.045, 0.05) * (0.85 + 0.3 * value_noise(p));
     var s = matte(col);
-    if (!inside) {
+    if (inside) {
+        s = street(world, aa, view);
+    } else {
         // The suburbs beyond: dark land strewn with distant lights.
         let margin = max(max(w.x - world.x, world.x - w.z), max(w.y - world.y, world.y - w.w));
         s.albedo = mix(col, vec3<f32>(0.03, 0.03, 0.028), smoothstep(0.0, scale * 0.05, margin));
@@ -491,7 +682,8 @@ fn fs_city(in: BoxOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let view = normalize(in.world - frame.eye.xyz);
     let floor_h = frame.sun.w;
-    let mat = in.material;
+    let mat = in.material & (AT_STREET - 1u);
+    let at_street = (in.material & AT_STREET) != 0u;
     let tone = (0.86 + 0.28 * rand2(in.block, 3u)) * in.weathering;
 
     let is_roof = n.z > 0.5;
@@ -517,15 +709,13 @@ fn fs_city(in: BoxOut) -> @location(0) vec4<f32> {
 
     var s = matte(vec3<f32>(0.3));
     if (mat == GROUND) {
-        s = ground(in.world, dw.xy);
+        s = ground(in.world, dw.xy, view);
     } else if (mat == 0u) {
-        // Plaza: pavers tinted with the folder's colour, kerbed at the edge.
+        // An opened folder's top is the streets between its children; its
+        // sides are kerbstone tinted with the folder's colour.
         let paving = mix(vec3<f32>(0.26, 0.25, 0.24), in.tint * 0.55, 0.35);
         if (is_roof) {
-            let tile = floor_h * 0.6;
-            let fine = 1.0 - smoothstep(0.1, 0.35, max(aa.x, aa.y) / tile);
-            let joint = (1.0 - rect_mask(fract(in.local.xy / tile), vec2<f32>(0.04), vec2<f32>(0.96), aa / tile)) * fine;
-            s = roof(paving * (1.0 - joint * 0.25), in.local.xy, in.size.xy, aa, floor_h * 0.7, in.block);
+            s = street(in.world, dw.xy, view);
         } else {
             s = matte(paving * 0.6);
         }
@@ -541,6 +731,24 @@ fn fs_city(in: BoxOut) -> @location(0) vec4<f32> {
                 default: {}
             }
             s = roof(mix(base, in.tint * 0.4, 0.25) * tone, in.local.xy, in.size.xy, aa, floor_h, in.block);
+            if (mat == 4u) {
+                // Skylight strips run the length of a shed's roof.
+                let across = select(in.local.x, in.local.y, in.size.x > in.size.y);
+                let pitch = floor_h * 2.2;
+                let fine = 1.0 - smoothstep(0.1, 0.35, max(aa.x, aa.y) / pitch);
+                let strip = rect_mask(vec2<f32>(fract(across / pitch), 0.5), vec2<f32>(0.35, 0.0), vec2<f32>(0.65, 1.0), vec2<f32>(max(aa.x, aa.y) / pitch, 0.0)) * fine;
+                let inside = step(floor_h * 0.5, min(min(in.local.x, in.size.x - in.local.x), min(in.local.y, in.size.y - in.local.y)));
+                let k = strip * inside;
+                s.albedo *= 1.0 - k * 0.8;
+                s.emission += (window_glass(view, n) * 0.5 + WARM_WINDOW * 0.25) * k;
+            } else if (mat == 3u) {
+                // Planted roofs: grass and shrubs in patches.
+                let p = in.local.xy / floor_h;
+                let patchy = value_noise(p * 0.7 + f32(in.block % 53u)) * 0.6 + value_noise(p * 2.3) * 0.4;
+                let green = mix(vec3<f32>(0.05, 0.10, 0.03), vec3<f32>(0.11, 0.17, 0.05), patchy) * tone;
+                let edge = min(min(in.local.x, in.size.x - in.local.x), min(in.local.y, in.size.y - in.local.y));
+                s.albedo = mix(s.albedo, green, smoothstep(floor_h * 0.3, floor_h * 0.45, edge));
+            }
         } else {
             switch mat {
                 case 1u: { s = office(wall, floor_h, view, n); }
@@ -550,7 +758,14 @@ fn fs_city(in: BoxOut) -> @location(0) vec4<f32> {
                 case 5u: { s = residential(wall, floor_h, tone, view, n); }
                 default: { s = mixed(wall, floor_h, tone, view, n); }
             }
+            if (at_street && mat != 4u) {
+                s = storefront(s, wall, floor_h, in.tint, view, n);
+            }
         }
+    } else if (mat == EQUIPMENT) {
+        s = equipment(in.local, in.size, is_roof, wall, floor_h, tone);
+    } else if (mat == MAST) {
+        s = mast(in.local, in.size);
     }
 
     // Light: the low sun, a sky dome above and warm bounce from below.
@@ -558,12 +773,7 @@ fn fs_city(in: BoxOut) -> @location(0) vec4<f32> {
     let lit = shadow(in.world, n);
     let diffuse = max(dot(n, sun), 0.0) * lit;
     let hemi = mix(vec3<f32>(0.10, 0.06, 0.05), vec3<f32>(0.20, 0.22, 0.38), n.z * 0.5 + 0.5);
-    // Walls darken toward their foot, where little sky reaches.
-    var ao = 1.0;
-    if (is_wall && mat != GROUND) {
-        ao = 0.45 + 0.55 * smoothstep(0.0, floor_h * 3.0, in.local.z);
-        ao *= 0.6 + 0.4 * smoothstep(0.0, frame.eye.w * 0.05, in.world.z);
-    }
+    let ao = textureSampleLevel(ao_map, street_sampler, in.pos.xy / frame.view.xy, 0.0).r;
     var col = s.albedo * (SUN_COLOR * SUN_POWER * diffuse + hemi * ao) + s.emission;
     if (s.gloss > 0.0) {
         let h = normalize(sun - view);

@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 use eframe::egui_wgpu;
 
-use crate::city::{self, Block, Camera, District, Morph, Part, Projection};
+use crate::city::{self, Block, Camera, District, Morph, Part, Projection, StreetMap};
 
 use crate::color::{self, OTHER, Palette, Rgb};
 use crate::hidden::Hidden;
@@ -663,7 +663,13 @@ impl Model {
                 );
                 let moving = self.transition.as_ref().zip(progress).map(|(tr, t)| {
                     let (blocks, parts) = tr.morph.at(t);
-                    let scene = Arc::new(Scene::new(&blocks, &parts, *world));
+                    let scene = Arc::new(Scene::new(
+                        &blocks,
+                        &parts,
+                        *world,
+                        scene.streets.clone(),
+                        false,
+                    ));
                     (roofs_of(&blocks, &parts), blocks, parts, scene)
                 });
                 let (blocks, parts, roofs, scene) = match &moving {
@@ -782,7 +788,10 @@ impl Model {
                 ..
             },
             Drawn::City {
-                blocks, parts, world, ..
+                blocks,
+                parts,
+                world,
+                ..
             },
         ) = (&old.drawn, &new.drawn)
         else {
@@ -866,9 +875,10 @@ impl Model {
                         .map_or(0, |d| d.as_secs() as i64);
                     let blocks = city::build(&self.tree, &stats, &tiles, &fills, scale, now);
                     let parts = city::massing(&blocks, scale);
+                    let streets = Arc::new(StreetMap::new(&blocks, rect, city::STREET_TEXELS));
                     Drawn::City {
                         roofs: roofs_of(&blocks, &parts),
-                        scene: Arc::new(Scene::new(&blocks, &parts, rect)),
+                        scene: Arc::new(Scene::new(&blocks, &parts, rect, streets, true)),
                         blocks,
                         parts,
                         world: rect,

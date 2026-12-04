@@ -614,3 +614,166 @@ fn a_folder_keeps_its_setbacks_under_any_view_root() {
     assert!(alone.len() > 1, "a slender tower steps back");
     assert_eq!(alone, second);
 }
+
+#[test]
+fn roof_machinery_stands_apart_on_the_top_tier() {
+    let scale = 1000.0;
+    let floor = scale * city::FLOOR;
+    let mut with_equipment = 0;
+    for seed in 0..40u32 {
+        for district in [
+            city::District::Office,
+            city::District::Residential,
+            city::District::Mixed,
+        ] {
+            let mut b = tower(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 120.0,
+                    h: 90.0,
+                },
+                (8 + seed) as f32 * floor,
+                district,
+            );
+            b.item = Item::Node(lightdisks::tree::NodeId(seed));
+            let parts = city::massing(std::slice::from_ref(&b), scale);
+            let body: Vec<_> = parts
+                .iter()
+                .filter(|p| p.material == city::Material::Facade(district))
+                .collect();
+            let roof = body
+                .iter()
+                .max_by(|a, b| a.top().total_cmp(&b.top()))
+                .unwrap();
+            let extras: Vec<_> = parts
+                .iter()
+                .filter(|p| matches!(p.material, city::Material::Equipment | city::Material::Mast))
+                .collect();
+            with_equipment += usize::from(
+                extras
+                    .iter()
+                    .any(|p| p.material == city::Material::Equipment),
+            );
+            for p in &extras {
+                assert!((p.min[2] - roof.top()).abs() < 1e-3, "sits on the roof");
+                assert!(
+                    p.min[0] >= roof.min[0]
+                        && p.min[0] + p.size[0] <= roof.min[0] + roof.size[0] + 1e-3
+                );
+                assert!(
+                    p.min[1] >= roof.min[1]
+                        && p.min[1] + p.size[1] <= roof.min[1] + roof.size[1] + 1e-3
+                );
+            }
+            for (k, a) in extras.iter().enumerate() {
+                for c in &extras[k + 1..] {
+                    let apart = a.min[0] + a.size[0] <= c.min[0]
+                        || c.min[0] + c.size[0] <= a.min[0]
+                        || a.min[1] + a.size[1] <= c.min[1]
+                        || c.min[1] + c.size[1] <= a.min[1];
+                    assert!(apart, "roof pieces overlap");
+                }
+            }
+        }
+    }
+    assert!(with_equipment > 60, "most roofs carry machinery");
+}
+
+#[test]
+fn tall_offices_carry_a_mast_and_low_districts_bare_roofs() {
+    let scale = 1000.0;
+    let floor = scale * city::FLOOR;
+    let footprint = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 80.0,
+        h: 80.0,
+    };
+    let has = |b: &city::Block, m: city::Material| {
+        city::massing(std::slice::from_ref(b), scale)
+            .iter()
+            .any(|p| p.material == m)
+    };
+    assert!(has(
+        &tower(footprint, 40.0 * floor, city::District::Office),
+        city::Material::Mast
+    ));
+    assert!(!has(
+        &tower(footprint, 12.0 * floor, city::District::Office),
+        city::Material::Mast
+    ));
+    for district in [city::District::Warehouse, city::District::Gallery] {
+        let b = tower(footprint, 40.0 * floor, district);
+        assert!(!has(&b, city::Material::Mast));
+        assert!(!has(&b, city::Material::Equipment));
+    }
+}
+
+#[test]
+fn the_street_map_finds_kerbs_lane_middles_and_crossings() {
+    let world = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 100.0,
+        h: 100.0,
+    };
+    let street = city::street_width(1, 100.0);
+    let side = 50.0 - street / 2.0;
+    let blocks: Vec<_> = [
+        (0.0, 0.0),
+        (50.0 + street / 2.0, 0.0),
+        (0.0, 50.0 + street / 2.0),
+        (50.0 + street / 2.0, 50.0 + street / 2.0),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &(x, y))| city::Block {
+        end: i + 1,
+        ..tower(
+            Rect {
+                x,
+                y,
+                w: side,
+                h: side,
+            },
+            10.0,
+            city::District::Office,
+        )
+    })
+    .collect();
+    let map = city::StreetMap::new(&blocks, world, city::STREET_TEXELS);
+    let at = |x: f32, y: f32| {
+        let t = 100.0 / map.size[0] as f32;
+        map.texels[(y / t) as usize * map.size[0] as usize + (x / t) as usize]
+    };
+    let [kerb, width, junction, zebra] = at(20.0, 25.0);
+    assert_eq!(
+        (kerb, width, junction, zebra),
+        (0, 0, 0, 0),
+        "under a tower"
+    );
+
+    let road = |x| at(x, 50.0);
+    assert_eq!(road(20.0)[1], 255, "the widest street");
+    assert!(
+        road(20.0)[0] > 110,
+        "the middle of the road is half a width from either kerb"
+    );
+    let edge = at(20.0, 50.0 - street / 2.0 + 0.1);
+    assert!(edge[0] < 40, "beside a tower is near the kerb");
+    assert_eq!(road(20.0)[2], 0, "a straight road is no junction");
+    assert_eq!(road(20.0)[3], 0);
+
+    assert_eq!(at(50.0, 50.0)[2], 255, "the crossroads is a junction");
+    assert_eq!(
+        road(side - 0.3)[3],
+        128,
+        "a crossing across the road along x"
+    );
+    assert_eq!(
+        at(50.0, side - 0.3)[3],
+        255,
+        "a crossing across the road along y"
+    );
+}

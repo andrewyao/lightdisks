@@ -292,10 +292,234 @@ pub fn build(
     blocks
 }
 
+/// Width of the streets between blocks at `depth`, which starts at 1, in a
+/// city `scale` units across.
+pub fn street_width(depth: u8, scale: f32) -> f32 {
+    scale * STREET * STREET_NARROWING.powi(depth.max(1) as i32 - 1)
+}
+
+/// The streets of a city as a grid over its footprint, for the shader to
+/// paint kerbs, lane lines and crossings from.
+pub struct StreetMap {
+    pub size: [u32; 2],
+    /// Row by row from the footprint's low corner, one texel each:
+    /// - distance to the kerb as a share of the street's width, up to 1;
+    /// - the street's width as a share of the widest street, 0 under a tower;
+    /// - 1 where two streets cross;
+    /// - a zebra crossing: 0.5 across a street running along x, 1 along y.
+    pub texels: Vec<[u8; 4]>,
+}
+
+/// Texels across the street map's longer side.
+pub const STREET_TEXELS: u32 = 1024;
+/// A run of street longer than this many widths, both ways, is a junction.
+const JUNCTION_RUN: f32 = 1.6;
+/// How far a zebra crossing reaches out of a junction, in street widths.
+const CROSSING_REACH: f32 = 0.45;
+
+impl StreetMap {
+    pub fn new(blocks: &[Block], world: Rect, texels: u32) -> StreetMap {
+        let scale = world.w.max(world.h);
+        let texel = scale / texels as f32;
+        let nx = ((world.w / texel).round() as usize).max(1);
+        let ny = ((world.h / texel).round() as usize).max(1);
+        const GROUND: u32 = u32::MAX;
+
+        // What each texel's centre stands on: the deepest block over it.
+        let mut owner = vec![GROUND; nx * ny];
+        let mut depth = vec![0u8; blocks.len()];
+        for_each_with_parent(blocks, |i, parent| {
+            depth[i] = parent.map_or(1, |p| depth[p] + 1);
+            let r = blocks[i].rect;
+            let span = |lo: f32, len: f32, n: usize| {
+                let a = ((lo / texel - 0.5).ceil().max(0.0) as usize).min(n);
+                let b = (((lo + len) / texel - 0.5).ceil().max(0.0) as usize).min(n);
+                a..b
+            };
+            for y in span(r.y - world.y, r.h, ny) {
+                for x in span(r.x - world.x, r.w, nx) {
+                    owner[y * nx + x] = i as u32;
+                }
+            }
+        });
+        let width = |o: u32| -> f32 {
+            match o {
+                GROUND => street_width(1, scale),
+                o => match blocks[o as usize].shape {
+                    Shape::Platform => street_width(depth[o as usize] + 1, scale),
+                    Shape::Tower => 0.0,
+                },
+            }
+        };
+
+        // Squared texel distance to the nearest texel on an owner's edge.
+        let mut far = vec![f32::INFINITY; nx * ny];
+        for y in 0..ny {
+            for x in 0..nx {
+                let o = owner[y * nx + x];
+                let differs = |x2: usize, y2: usize| owner[y2 * nx + x2] != o;
+                if (x > 0 && differs(x - 1, y))
+                    || (x + 1 < nx && differs(x + 1, y))
+                    || (y > 0 && differs(x, y - 1))
+                    || (y + 1 < ny && differs(x, y + 1))
+                {
+                    far[y * nx + x] = 0.0;
+                }
+            }
+        }
+        distance_transform(&mut far, nx, ny);
+
+        // How long the run of the same surface through each texel is, each way.
+        let runs = |along_x: bool| -> Vec<u32> {
+            let (n, m) = if along_x { (ny, nx) } else { (nx, ny) };
+            let at = |line: usize, k: usize| {
+                if along_x {
+                    line * nx + k
+                } else {
+                    k * nx + line
+                }
+            };
+            let mut run = vec![0u32; nx * ny];
+            for line in 0..n {
+                let mut start = 0;
+                for k in 1..=m {
+                    if k == m || owner[at(line, k)] != owner[at(line, start)] {
+                        for j in start..k {
+                            run[at(line, j)] = (k - start) as u32;
+                        }
+                        start = k;
+                    }
+                }
+            }
+            run
+        };
+        let (run_x, run_y) = (runs(true), runs(false));
+        let wide = |i: usize, run: &[u32]| run[i] as f32 * texel > JUNCTION_RUN * width(owner[i]);
+        let junction: Vec<bool> = (0..nx * ny)
+            .map(|i| width(owner[i]) > 0.0 && wide(i, &run_x) && wide(i, &run_y))
+            .collect();
+
+        // Texels this close along their street to a junction of the same
+        // surface are a zebra crossing.
+        let mut zebra = vec![0u8; nx * ny];
+        for along_x in [true, false] {
+            let (n, m) = if along_x { (ny, nx) } else { (nx, ny) };
+            let at = |line: usize, k: usize| {
+                if along_x {
+                    line * nx + k
+                } else {
+                    k * nx + line
+                }
+            };
+            let run = if along_x { &run_y } else { &run_x };
+            for line in 0..n {
+                for forward in [true, false] {
+                    let mut last: Option<(usize, u32)> = None;
+                    for step in 0..m {
+                        let k = if forward { step } else { m - 1 - step };
+                        let i = at(line, k);
+                        let o = owner[i];
+                        if junction[i] {
+                            last = Some((step, o));
+                            continue;
+                        }
+                        let reach = CROSSING_REACH * width(o) / texel;
+                        let near =
+                            last.is_some_and(|(s, lo)| lo == o && ((step - s) as f32) <= reach);
+                        let across = !wide(i, run);
+                        if near && across && width(o) > 0.0 {
+                            zebra[i] = if along_x { 128 } else { 255 };
+                        }
+                    }
+                }
+            }
+        }
+
+        let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let widest = street_width(1, scale);
+        let texels = (0..nx * ny)
+            .map(|i| {
+                let w = width(owner[i]);
+                let d = (far[i].sqrt() + 0.5) * texel;
+                [
+                    if w > 0.0 { unit(d / w) } else { 0 },
+                    unit(w / widest),
+                    if junction[i] { 255 } else { 0 },
+                    zebra[i],
+                ]
+            })
+            .collect();
+        StreetMap {
+            size: [nx as u32, ny as u32],
+            texels,
+        }
+    }
+}
+
+/// Turns `f`, 0 at seeds and infinite elsewhere, into the squared distance to
+/// the nearest seed, after Felzenszwalb and Huttenlocher.
+fn distance_transform(f: &mut [f32], nx: usize, ny: usize) {
+    let mut line = Vec::new();
+    for x in 0..nx {
+        line.clear();
+        line.extend((0..ny).map(|y| f[y * nx + x]));
+        let d = transform_1d(&line);
+        for y in 0..ny {
+            f[y * nx + x] = d[y];
+        }
+    }
+    for y in 0..ny {
+        let d = transform_1d(&f[y * nx..(y + 1) * nx]);
+        f[y * nx..(y + 1) * nx].copy_from_slice(&d);
+    }
+}
+
+fn transform_1d(f: &[f32]) -> Vec<f32> {
+    let n = f.len();
+    let mut d = vec![f32::INFINITY; n];
+    // The parabolas of the lower envelope, and where each takes over.
+    let mut v: Vec<usize> = Vec::with_capacity(n);
+    let mut z: Vec<f32> = Vec::with_capacity(n + 1);
+    for q in 0..n {
+        if !f[q].is_finite() {
+            continue;
+        }
+        loop {
+            let Some(&p) = v.last() else {
+                v.push(q);
+                z.push(f32::NEG_INFINITY);
+                break;
+            };
+            let s = ((f[q] + (q * q) as f32) - (f[p] + (p * p) as f32)) / (2.0 * (q - p) as f32);
+            if s <= *z.last().unwrap() {
+                v.pop();
+                z.pop();
+            } else {
+                v.push(q);
+                z.push(s);
+                break;
+            }
+        }
+    }
+    if v.is_empty() {
+        return d;
+    }
+    z.push(f32::INFINITY);
+    let mut k = 0;
+    for (q, out) in d.iter_mut().enumerate() {
+        while z[k + 1] < q as f32 {
+            k += 1;
+        }
+        let p = v[k];
+        *out = (q as f32 - p as f32).powi(2) + f[p];
+    }
+    d
+}
+
 /// `rect` shrunk on every side by half a street, so neighbouring blocks stand
 /// a street apart. Streets narrow with `depth`, which starts at 1.
 fn with_streets(rect: Rect, depth: u8, scale: f32) -> Rect {
-    let street = scale * STREET * STREET_NARROWING.powi(depth.max(1) as i32 - 1);
+    let street = street_width(depth, scale);
     let half = (street / 2.0).min(rect.w.min(rect.h) * STREET_MAX_SHARE);
     Rect {
         x: rect.x + half,
@@ -424,6 +648,11 @@ impl Projection {
         std::array::from_fn(|c| std::array::from_fn(|r| rows[r][c]))
     }
 
+    /// Distance from the eye to the near plane.
+    pub fn near(&self) -> f32 {
+        self.near
+    }
+
     /// The view's right, up and forward axes, the first two scaled so that
     /// `forward + right * x + up * y` runs through normalized device
     /// coordinates `(x, y)`.
@@ -471,6 +700,10 @@ pub enum Material {
     Plaza,
     /// A tower's body, dressed for its district.
     Facade(District),
+    /// Machinery on a roof: a penthouse, a water tank, air handlers.
+    Equipment,
+    /// A spire or antenna crowning a tall tower.
+    Mast,
 }
 
 impl Material {
@@ -484,6 +717,8 @@ impl Material {
             Material::Facade(District::Warehouse) => 4,
             Material::Facade(District::Residential) => 5,
             Material::Facade(District::Mixed) => 6,
+            Material::Equipment => 8,
+            Material::Mast => 9,
         }
     }
 }
@@ -547,6 +782,11 @@ pub fn massing(blocks: &[Block], scale: f32) -> Vec<Part> {
     parts
 }
 
+/// Towers at least this many floors tall may stand on a podium; at least
+/// this many may carry a crown and a mast.
+const PODIUM_FLOORS: f32 = 10.0;
+const CROWN_FLOORS: f32 = 30.0;
+
 fn tower(b: &Block, i: usize, floor: f32, parts: &mut Vec<Part>) {
     // Seeded by what the block stands for, so a folder keeps its setbacks
     // under any view root.
@@ -573,11 +813,24 @@ fn tower(b: &Block, i: usize, floor: f32, parts: &mut Vec<Part>) {
     if tiers > 1 && rnd(1) < 0.25 {
         tiers -= 1;
     }
+    let tall = !low && b.height >= CROWN_FLOORS * floor;
+    let crown = if tall && b.district == District::Office {
+        2.0 * floor
+    } else {
+        0.0
+    };
 
     let facade = Material::Facade(b.district);
     let mut rect = b.rect;
     let mut z = b.z;
-    let mut left = b.height;
+    let mut left = b.height - crown;
+    if !low && b.height >= PODIUM_FLOORS * floor && rnd(2) < 0.7 {
+        let h = (2.0 + (rnd(3) * 3.0).floor()) * floor;
+        parts.push(slab(rect, z, h, facade, i));
+        z += h;
+        left -= h;
+        rect = step_in(rect, side, |k| 0.08 + 0.07 * rnd(30 + k));
+    }
     for t in 0..tiers {
         // Another tier needs a floor of its own above at least one of this.
         let last = t + 1 == tiers || left < 2.0 * floor;
@@ -587,12 +840,7 @@ fn tower(b: &Block, i: usize, floor: f32, parts: &mut Vec<Part>) {
             let h = left * (0.5 + 0.2 * rnd(10 + t));
             ((h / floor).round() * floor).clamp(floor, left - floor)
         };
-        parts.push(Part {
-            min: [rect.x, rect.y, z],
-            size: [rect.w, rect.h, h],
-            material: facade,
-            block: i,
-        });
+        parts.push(slab(rect, z, h, facade, i));
         z += h;
         left -= h;
         if last {
@@ -600,17 +848,108 @@ fn tower(b: &Block, i: usize, floor: f32, parts: &mut Vec<Part>) {
         }
         // Step in by a different share on each side, never below a third
         // of the footprint.
-        let cut = |k: usize, len: f32| len * (0.05 + 0.09 * rnd(k));
-        let (l, r) = (cut(20 + 4 * t, rect.w), cut(21 + 4 * t, rect.w));
-        let (n, s) = (cut(22 + 4 * t, rect.h), cut(23 + 4 * t, rect.h));
-        if rect.w - l - r > side / 3.0 && rect.h - n - s > side / 3.0 {
-            rect = Rect {
-                x: rect.x + l,
-                y: rect.y + n,
-                w: rect.w - l - r,
-                h: rect.h - n - s,
-            };
+        rect = step_in(rect, side, |k| 0.05 + 0.09 * rnd(20 + 4 * t + k));
+    }
+    if crown > 0.0 {
+        let top = step_in(rect, side, |_| 0.2);
+        if top == rect {
+            parts.last_mut().unwrap().size[2] += crown;
+        } else {
+            parts.push(slab(top, z, crown, facade, i));
+            rect = top;
         }
+        z += crown;
+    }
+
+    let mut taken: Vec<Rect> = Vec::new();
+    if tall && (b.district == District::Office || rnd(50) < 0.5) {
+        let w = (rect.w.min(rect.h) * 0.08).min(floor * 0.6);
+        let mast = Rect {
+            x: rect.x + (rect.w - w) / 2.0,
+            y: rect.y + (rect.h - w) / 2.0,
+            w,
+            h: w,
+        };
+        parts.push(slab(
+            mast,
+            z,
+            (3.0 + 3.0 * rnd(51)) * floor,
+            Material::Mast,
+            i,
+        ));
+        taken.push(mast);
+    }
+    // Roof machinery, sized in floors: width, depth, height.
+    let pieces: &[[f32; 3]] = match b.district {
+        District::Warehouse | District::Gallery => &[],
+        District::Residential => &[[2.2, 1.6, 1.0], [1.0, 1.0, 1.4]],
+        _ => &[[2.4, 1.8, 1.1], [1.2, 0.8, 0.5], [1.2, 0.8, 0.5]],
+    };
+    let lip = floor * 0.3;
+    let inner = Rect {
+        x: rect.x + lip,
+        y: rect.y + lip,
+        w: rect.w - 2.0 * lip,
+        h: rect.h - 2.0 * lip,
+    };
+    let gap = floor * 0.15;
+    for (k, &[pw, pd, ph]) in pieces.iter().enumerate() {
+        if k > 0 && rnd(60 + k) < 0.3 {
+            continue;
+        }
+        let (w, d) = if rnd(70 + k) < 0.5 {
+            (pw * floor, pd * floor)
+        } else {
+            (pd * floor, pw * floor)
+        };
+        if inner.w < w || inner.h < d {
+            continue;
+        }
+        let spot = (0..6).map(|a| Rect {
+            x: inner.x + rnd(80 + 8 * k + a) * (inner.w - w),
+            y: inner.y + rnd(130 + 8 * k + a) * (inner.h - d),
+            w,
+            h: d,
+        });
+        let free = |r: &Rect| {
+            taken.iter().all(|t| {
+                r.x + r.w + gap <= t.x
+                    || t.x + t.w + gap <= r.x
+                    || r.y + r.h + gap <= t.y
+                    || t.y + t.h + gap <= r.y
+            })
+        };
+        if let Some(r) = spot.into_iter().find(free) {
+            parts.push(slab(r, z, ph * floor, Material::Equipment, i));
+            taken.push(r);
+        }
+    }
+}
+
+fn slab(rect: Rect, z: f32, h: f32, material: Material, block: usize) -> Part {
+    Part {
+        min: [rect.x, rect.y, z],
+        size: [rect.w, rect.h, h],
+        material,
+        block,
+    }
+}
+
+/// `rect` stepped in on its four sides (west, east, south, north) by `share`
+/// of its width or depth, unless that would leave less than a third of
+/// `side` either way.
+fn step_in(rect: Rect, side: f32, share: impl Fn(usize) -> f32) -> Rect {
+    let (l, r) = (rect.w * share(0), rect.w * share(1));
+    let (n, s) = (rect.h * share(2), rect.h * share(3));
+    if rect.w - l - r > side / 3.0 && rect.h - n - s > side / 3.0 {
+        Rect {
+            x: rect.x + l,
+            y: rect.y + n,
+            w: rect.w - l - r,
+            h: rect.h - n - s,
+        }
+    } else {
+        rect
     }
 }
 

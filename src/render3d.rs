@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use eframe::egui;
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
 
-use crate::city::{self, Block, Part, Projection, Vec3};
+use crate::city::{self, Block, Part, Projection, StreetMap, Vec3};
 use crate::color::Rgb;
 use crate::layout::Rect;
 
@@ -17,8 +17,14 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SHADOW_SIZE: u32 = 2048;
 /// The glow is blurred at this fraction of the panel's size.
 const BLOOM_DIVISOR: u32 = 4;
+/// Ambient occlusion is worked out at this fraction of the panel's size.
+const AO_DIVISOR: u32 = 2;
+const AO: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 /// The shader's material number for the ground.
 const GROUND: u32 = 7;
+/// Flags a part standing on its block's floor, mirroring `AT_STREET` in
+/// city.wgsl.
+const AT_STREET: u32 = 16;
 
 /// One box, as the shader reads it.
 #[repr(C)]
@@ -38,18 +44,29 @@ pub struct Scene {
     /// Corners of the box holding the city, for aiming the sun's shadows.
     lo: Vec3,
     hi: Vec3,
+    pub streets: Arc<StreetMap>,
+    /// Whether the blocks stand where `streets` was drawn from, so its kerbs
+    /// and markings line up with them. False while the city moves.
+    settled: bool,
 }
 
 impl Scene {
-    pub fn new(blocks: &[Block], parts: &[Part], world: Rect) -> Scene {
+    pub fn new(
+        blocks: &[Block],
+        parts: &[Part],
+        world: Rect,
+        streets: Arc<StreetMap>,
+        settled: bool,
+    ) -> Scene {
         let scale = world.w.max(world.h);
         let mut instances: Vec<Instance> = parts
             .iter()
             .map(|p| {
                 let b = &blocks[p.block];
+                let at_street = if p.min[2] == b.z { AT_STREET } else { 0 };
                 Instance {
                     min: p.min,
-                    material: p.material.id(),
+                    material: p.material.id() | at_street,
                     size: p.size,
                     block: p.block as u32,
                     tint: linear(b.fill),
@@ -74,6 +91,8 @@ impl Scene {
             instances,
             lo: [world.x - margin, world.y - margin, -scale * 0.01],
             hi: [world.x + world.w + margin, world.y + world.h + margin, top],
+            streets,
+            settled,
         }
     }
 }
@@ -102,6 +121,11 @@ struct Uniform {
     cam_fwd: [f32; 4],
     world: [f32; 4],
     pick: [u32; 4],
+    /// x: how strongly kerbs and markings show, 0 to 1. y: the widest
+    /// street's width.
+    streets: [f32; 4],
+    /// x, y: the full-size target in pixels. z: the near plane's distance.
+    view: [f32; 4],
 }
 
 /// One frame of the city, handed to egui as a paint callback.
@@ -138,6 +162,13 @@ pub fn frame(
             cam_fwd: v4(fwd, 0.0),
             world: [world.x, world.y, world.x + world.w, world.y + world.h],
             pick: [tag(hovered), tag(selected), 0, 0],
+            streets: [
+                if scene.settled { 1.0 } else { 0.0 },
+                city::street_width(1, scale),
+                0.0,
+                0.0,
+            ],
+            view: [size[0] as f32, size[1] as f32, projection.near(), 0.0],
         },
         size: [size[0].max(1), size[1].max(1)],
     }
@@ -185,8 +216,19 @@ pub struct CityRenderer {
     samples: u32,
     uniform: wgpu::Buffer,
     frame_group: wgpu::BindGroup,
-    shadow_group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    surroundings_layout: wgpu::BindGroupLayout,
+    ao_layout: wgpu::BindGroupLayout,
+    ao_blur_layout: wgpu::BindGroupLayout,
+    /// The street map last uploaded, and its texture.
+    streets: Option<(Arc<StreetMap>, wgpu::TextureView)>,
+    /// Shadows, streets and ambient occlusion for the city pass; remade
+    /// when the street map or the targets change.
+    surroundings: Option<wgpu::BindGroup>,
+    depth_only: wgpu::RenderPipeline,
+    ao: wgpu::RenderPipeline,
+    ao_blur: wgpu::RenderPipeline,
     post_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     shadow: wgpu::RenderPipeline,
@@ -208,6 +250,12 @@ struct Targets {
     depth: wgpu::TextureView,
     bloom_a: wgpu::TextureView,
     bloom_b: wgpu::TextureView,
+    /// Half-size depth, the raw occlusion and its blur.
+    ao_depth: wgpu::TextureView,
+    ao_raw: wgpu::TextureView,
+    ao: wgpu::TextureView,
+    ao_group: wgpu::BindGroup,
+    ao_blur_group: wgpu::BindGroup,
     bright_group: wgpu::BindGroup,
     blur_h_group: wgpu::BindGroup,
     blur_v_group: wgpu::BindGroup,
@@ -234,7 +282,15 @@ impl CityRenderer {
 
         let city_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("city"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("city.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("frame.wgsl"), include_str!("city.wgsl")).into(),
+            ),
+        });
+        let ao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("city ao"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("frame.wgsl"), include_str!("ssao.wgsl")).into(),
+            ),
         });
         let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("city post"),
@@ -291,42 +347,6 @@ impl CityRenderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
-        let shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("city shadow"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-            ],
-        });
-        let shadow_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("city shadow"),
-            layout: &shadow_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
-                },
-            ],
-        });
-
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -337,6 +357,64 @@ impl CityRenderer {
             },
             count: None,
         };
+        let surroundings_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("city surroundings"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    texture_entry(4),
+                ],
+            });
+        let depth_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let ao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("city ao"),
+            entries: &[depth_entry(0)],
+        });
+        let ao_blur_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("city ao blur"),
+            entries: &[depth_entry(0), texture_entry(1)],
+        });
+
         let post_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("city post"),
             entries: &[
@@ -366,9 +444,11 @@ impl CityRenderer {
                 immediate_size: 0,
             })
         };
-        let scene_layout = layout(&[&frame_layout, &shadow_layout]);
+        let scene_layout = layout(&[&frame_layout, &surroundings_layout]);
         let shadow_only = layout(&[&frame_layout]);
         let post = layout(&[&post_layout]);
+        let ao_pipeline_layout = layout(&[&frame_layout, &ao_layout]);
+        let ao_blur_pipeline_layout = layout(&[&frame_layout, &ao_blur_layout]);
 
         let instance_attrs = wgpu::vertex_attr_array![
             0 => Float32x3, 1 => Uint32, 2 => Float32x3, 3 => Uint32, 4 => Float32x3, 5 => Float32
@@ -462,7 +542,7 @@ impl CityRenderer {
             vertex: wgpu::VertexState {
                 module: &city_shader,
                 entry_point: Some("vs_city"),
-                buffers: &[Some(instances)],
+                buffers: &[Some(instances.clone())],
                 compilation_options: Default::default(),
             },
             primitive,
@@ -481,6 +561,53 @@ impl CityRenderer {
             multiview_mask: None,
             cache: None,
         });
+        // Depth is reversed here too.
+        let depth_only = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("city depth"),
+            layout: Some(&shadow_only),
+            vertex: wgpu::VertexState {
+                module: &city_shader,
+                entry_point: Some("vs_city"),
+                buffers: &[Some(instances.clone())],
+                compilation_options: Default::default(),
+            },
+            primitive,
+            depth_stencil: depth(
+                true,
+                wgpu::CompareFunction::Greater,
+                wgpu::DepthBiasState::default(),
+            ),
+            multisample: multisample(1),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+        let ao_target = target(AO);
+        let ao_pass = |label, entry, layout| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &ao_shader,
+                    entry_point: Some("vs_full"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                primitive,
+                depth_stencil: None,
+                multisample: multisample(1),
+                fragment: Some(wgpu::FragmentState {
+                    module: &ao_shader,
+                    entry_point: Some(entry),
+                    targets: &ao_target,
+                    compilation_options: Default::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let ao = ao_pass("city ao", "fs_ao", &ao_pipeline_layout);
+        let ao_blur = ao_pass("city ao blur", "fs_blur", &ao_blur_pipeline_layout);
         let full = |label, entry, targets: &[Option<wgpu::ColorTargetState>]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -521,8 +648,16 @@ impl CityRenderer {
             samples,
             uniform,
             frame_group,
-            shadow_group,
             shadow_view,
+            shadow_sampler,
+            surroundings_layout,
+            ao_layout,
+            ao_blur_layout,
+            streets: None,
+            surroundings: None,
+            depth_only,
+            ao,
+            ao_blur,
             post_layout,
             sampler,
             shadow,
@@ -565,6 +700,80 @@ impl CityRenderer {
         self.uploaded = Some((scene.clone(), buffer));
     }
 
+    /// Uploads `streets` and rebuilds the bind group over it, unless it is
+    /// the map already there.
+    fn upload_streets(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        streets: &Arc<StreetMap>,
+    ) {
+        if self
+            .streets
+            .as_ref()
+            .is_some_and(|(s, _)| Arc::ptr_eq(s, streets))
+        {
+            return;
+        }
+        use egui_wgpu::wgpu::util::DeviceExt as _;
+        let texture = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("city streets"),
+                size: wgpu::Extent3d {
+                    width: streets.size[0],
+                    height: streets.size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&streets.texels),
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.streets = Some((streets.clone(), view));
+        self.surroundings = None;
+    }
+
+    fn surroundings(&mut self, device: &wgpu::Device) {
+        let (Some((_, streets)), Some(t), None) =
+            (&self.streets, &self.targets, &self.surroundings)
+        else {
+            return;
+        };
+        self.surroundings = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("city surroundings"),
+            layout: &self.surroundings_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(streets),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&t.ao),
+                },
+            ],
+        }));
+    }
+
     fn resize(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         if self.targets.as_ref().is_some_and(|t| t.size == size) {
             return;
@@ -597,6 +806,24 @@ impl CityRenderer {
         let depth = texture("city depth", size, DEPTH, self.samples, false);
         let bloom_a = texture("city bloom a", small, HDR, 1, true);
         let bloom_b = texture("city bloom b", small, HDR, 1, true);
+        let half = size.map(|v| (v / AO_DIVISOR).max(1));
+        let ao_depth = texture("city ao depth", half, DEPTH, 1, true);
+        let ao_raw = texture("city ao raw", half, AO, 1, true);
+        let ao = texture("city ao", half, AO, 1, true);
+        let entry = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        };
+        let ao_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("city ao"),
+            layout: &self.ao_layout,
+            entries: &[entry(0, &ao_depth)],
+        });
+        let ao_blur_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("city ao blur"),
+            layout: &self.ao_blur_layout,
+            entries: &[entry(0, &ao_depth), entry(1, &ao_raw)],
+        });
         let group = |a: &wgpu::TextureView, b: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
@@ -628,7 +855,13 @@ impl CityRenderer {
             depth,
             bloom_a,
             bloom_b,
+            ao_depth,
+            ao_raw,
+            ao,
+            ao_group,
+            ao_blur_group,
         });
+        self.surroundings = None;
     }
 }
 
@@ -670,9 +903,13 @@ impl CallbackTrait for CityFrame {
             return Vec::new();
         };
         r.upload(device, queue, &self.scene);
+        r.upload_streets(device, queue, &self.scene.streets);
         r.resize(device, self.size);
+        r.surroundings(device);
         queue.write_buffer(&r.uniform, 0, bytemuck::bytes_of(&self.uniform));
-        let (Some((_, instances)), Some(t)) = (&r.uploaded, &r.targets) else {
+        let (Some((_, instances)), Some(t), Some(surroundings)) =
+            (&r.uploaded, &r.targets, &r.surroundings)
+        else {
             return Vec::new();
         };
         let count = self.scene.instances.len() as u32;
@@ -694,6 +931,46 @@ impl CallbackTrait for CityFrame {
             pass.set_bind_group(0, &r.frame_group, &[]);
             pass.set_vertex_buffer(0, instances.slice(..));
             pass.draw(0..36, 0..count);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("city ao depth"),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.ao_depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&r.depth_only);
+            pass.set_bind_group(0, &r.frame_group, &[]);
+            pass.set_vertex_buffer(0, instances.slice(..));
+            pass.draw(0..36, 0..count);
+        }
+        for (label, view, pipeline, group) in [
+            ("city ao", &t.ao_raw, &r.ao, &t.ao_group),
+            ("city ao blur", &t.ao, &r.ao_blur, &t.ao_blur_group),
+        ] {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &r.frame_group, &[]);
+            pass.set_bind_group(1, group, &[]);
+            pass.draw(0..3, 0..1);
         }
         {
             let (view, resolve) = match &t.msaa {
@@ -726,7 +1003,7 @@ impl CallbackTrait for CityFrame {
                 ..Default::default()
             });
             pass.set_bind_group(0, &r.frame_group, &[]);
-            pass.set_bind_group(1, &r.shadow_group, &[]);
+            pass.set_bind_group(1, surroundings, &[]);
             pass.set_pipeline(&r.sky);
             pass.draw(0..3, 0..1);
             pass.set_pipeline(&r.city);

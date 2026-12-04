@@ -1772,6 +1772,8 @@ dependencies = [
  "libc",
  "naga",
  "notify",
+ "png",
+ "pollster 0.4.0",
  "rayon",
  "rfd",
  "tempfile",
