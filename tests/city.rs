@@ -480,13 +480,19 @@ fn zooming_in_ends_on_the_new_city_with_the_rest_flat() {
 
     let (blocks, parts) = morph.at(1.0);
     for (b, n) in blocks.iter().zip(&new) {
-        assert!(same_volume(b, n), "{:?} ends where the new city has it", b.item);
+        assert!(
+            same_volume(b, n),
+            "{:?} ends where the new city has it",
+            b.item
+        );
     }
     for b in &blocks[new.len()..] {
         assert_eq!(b.height, 0.0, "{:?} left the view, so it is flat", b.item);
     }
     assert!(
-        blocks[new.len()..].iter().any(|b| b.item == Item::Node(big)),
+        blocks[new.len()..]
+            .iter()
+            .any(|b| b.item == Item::Node(big)),
         "the zoomed folder's own slab sinks"
     );
     for (p, n) in parts.iter().zip(&new_parts) {
@@ -539,8 +545,15 @@ fn the_focused_folder_stretches_to_the_view_as_it_moves() {
         let (blocks, _) = morph.at(t);
         blocks.iter().find(|b| b.item == deep).unwrap().rect
     };
-    let (start, mid, end) = (aspect(footprint(0.0)), aspect(footprint(0.5)), aspect(footprint(1.0)));
-    assert!(!close(start, end), "the layout changes shape: {start} vs {end}");
+    let (start, mid, end) = (
+        aspect(footprint(0.0)),
+        aspect(footprint(0.5)),
+        aspect(footprint(1.0)),
+    );
+    assert!(
+        !close(start, end),
+        "the layout changes shape: {start} vs {end}"
+    );
     assert!(
         mid > start.min(end) && mid < start.max(end),
         "halfway its aspect {mid} lies between {start} and {end}"
@@ -575,13 +588,26 @@ fn zooming_out_raises_the_parent_around_the_old_view() {
     );
     let (start, _) = morph.at(0.0);
     let (end, _) = morph.at(1.0);
-    let at = |blocks: &[city::Block], item: Item| blocks.iter().find(|b| b.item == item).unwrap().clone();
+    let at = |blocks: &[city::Block], item: Item| {
+        blocks.iter().find(|b| b.item == item).unwrap().clone()
+    };
     let slab = Item::Node(big);
-    assert_eq!(at(&start, slab).height, 0.0, "the old root rises from the ground");
-    assert!(close(aspect(at(&start, slab).rect), aspect(WORLD)), "and starts filling the view");
+    assert_eq!(
+        at(&start, slab).height,
+        0.0,
+        "the old root rises from the ground"
+    );
+    assert!(
+        close(aspect(at(&start, slab).rect), aspect(WORLD)),
+        "and starts filling the view"
+    );
     assert!(same_volume(&at(&end, slab), &at(&new, slab)));
     let small = Item::Node(id(&tree, "small"));
-    assert_eq!(at(&start, small).height, 0.0, "a sibling grows in from outside the view");
+    assert_eq!(
+        at(&start, small).height,
+        0.0,
+        "a sibling grows in from outside the view"
+    );
     let r = at(&start, small).rect;
     assert!(
         r.x >= WORLD.w - 1e-2 || r.y >= WORLD.h - 1e-2 || r.x + r.w <= 1e-2 || r.y + r.h <= 1e-2,

@@ -160,4 +160,56 @@ impl Tree {
             self.nodes[a.0 as usize].size -= size;
         }
     }
+
+    /// Puts `sub`, a fresh scan of the folder `dir`, in place of what `dir`
+    /// held. The new entries go after every existing one, so parents still
+    /// precede children; the old ones stay in the arena, cut off from the root.
+    pub fn graft(&mut self, dir: NodeId, sub: Tree) {
+        if dir == Self::ROOT {
+            let root_path = std::mem::take(&mut self.root_path);
+            *self = Tree { root_path, ..sub };
+            return;
+        }
+        self.remove(dir);
+        if let Kind::Dir { children } = &self.node(dir).kind {
+            for c in children.clone() {
+                self.nodes[c as usize].parent = None;
+            }
+        }
+        let exts: Vec<ExtId> = sub.exts.names.iter().map(|n| self.exts.intern(n)).collect();
+        for (ext, bytes) in exts.iter().zip(&sub.exts.bytes) {
+            self.exts.bytes[ext.0 as usize] += bytes;
+        }
+        // Sub-tree id k > 0 becomes k + offset; its root becomes `dir`.
+        let offset = self.nodes.len() as u32 - 1;
+        let kind = |kind: Kind| match kind {
+            Kind::Dir { children } => Kind::Dir {
+                children: children.start + offset..children.end + offset,
+            },
+            Kind::File { ext } => Kind::File {
+                ext: exts[ext.0 as usize],
+            },
+            Kind::Other => Kind::Other,
+        };
+        let mut nodes = sub.nodes.into_iter();
+        let root = nodes.next().expect("a scan has a root");
+        for node in nodes {
+            let parent = node.parent.map(|p| match p {
+                Self::ROOT => dir,
+                p => NodeId(p.0 + offset),
+            });
+            self.nodes.push(Node {
+                parent,
+                kind: kind(node.kind),
+                ..node
+            });
+        }
+        let d = &mut self.nodes[dir.0 as usize];
+        d.modified = root.modified;
+        d.kind = kind(root.kind);
+        let ancestors: Vec<NodeId> = self.ancestors(dir).collect();
+        for a in ancestors {
+            self.nodes[a.0 as usize].size += root.size;
+        }
+    }
 }

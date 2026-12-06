@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Instant;
 
 use eframe::egui::{
     self, Align2, Color32, ColorImage, FontId, Id, Label, Mesh, Modal, Painter, PointerButton,
@@ -17,6 +18,7 @@ use crate::color::{self, OTHER, Palette, Rgb};
 use crate::hidden::Hidden;
 use crate::human_size;
 use crate::layout::{self, FolderTile, Item, Rect, Tile};
+use crate::photos;
 use crate::render::{self, Raster};
 use crate::render3d::{self, Scene};
 use crate::scan::{self, Progress, ScanMsg};
@@ -48,11 +50,44 @@ pub enum Phase {
         root: PathBuf,
         rx: Receiver<ScanMsg>,
         progress: Progress,
-        /// Started with the scan so deletions during it are not missed.
-        watch: Result<Watch, String>,
+        started: Instant,
+        target: Target,
     },
     Ready(Box<Model>),
     Failed(String),
+}
+
+/// Where a finished scan goes.
+pub enum Target {
+    /// A new folder. The watch is started with the scan so deletions during
+    /// it are not missed.
+    Fresh { watch: Result<Watch, String> },
+    /// The folder `dir` of an open scan, read again.
+    Rescan { model: Box<Model>, dir: NodeId },
+}
+
+impl Target {
+    fn finish(self, scan: Result<Tree, String>) -> Phase {
+        match (self, scan) {
+            (Target::Fresh { watch }, Ok(tree)) => Phase::Ready(Box::new(Model::new(tree, watch))),
+            (Target::Fresh { .. }, Err(e)) => Phase::Failed(e),
+            (Target::Rescan { mut model, dir }, Ok(tree)) => {
+                model.graft(dir, tree);
+                Phase::Ready(model)
+            }
+            (Target::Rescan { mut model, .. }, Err(e)) => {
+                model.notice = Some(format!("Rescan failed: {e}"));
+                Phase::Ready(model)
+            }
+        }
+    }
+
+    fn cancel(self) -> Phase {
+        match self {
+            Target::Fresh { .. } => Phase::Picking,
+            Target::Rescan { model, .. } => Phase::Ready(model),
+        }
+    }
 }
 
 pub struct Model {
@@ -75,6 +110,8 @@ pub struct Model {
     watch: Option<Watch>,
     /// Where the disk holding the scan is mounted, to find it in `App::volumes`.
     disk: Option<PathBuf>,
+    /// LightPhotos.app, when installed.
+    lightphotos: Option<PathBuf>,
 }
 
 /// The city moving to a new view root. `start` is in egui seconds.
@@ -133,6 +170,7 @@ impl App {
             Some(path) => start_scan(&cc.egui_ctx, path),
             None => Phase::Picking,
         };
+        style_buttons(&cc.egui_ctx);
         if let Some(state) = &cc.wgpu_render_state {
             render3d::install(state);
         }
@@ -145,33 +183,27 @@ impl App {
     }
 
     fn poll_scan(&mut self) {
-        let Phase::Scanning {
-            rx,
-            progress,
-            watch,
-            ..
-        } = &mut self.phase
-        else {
+        let Phase::Scanning { rx, progress, .. } = &mut self.phase else {
             return;
         };
-        loop {
+        let scan = loop {
             match rx.try_recv() {
                 Ok(ScanMsg::Progress(p)) => *progress = p,
-                Ok(ScanMsg::Done(tree)) => {
-                    let watch = std::mem::replace(watch, Err(String::new()));
-                    self.phase = Phase::Ready(Box::new(Model::new(tree, watch)));
-                    return;
-                }
-                Ok(ScanMsg::Failed(e)) => {
-                    self.phase = Phase::Failed(e);
-                    return;
-                }
+                Ok(ScanMsg::Done(tree)) => break Ok(tree),
+                Ok(ScanMsg::Failed(e)) => break Err(e),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
-                    self.phase = Phase::Failed("the scan stopped unexpectedly".into());
-                    return;
+                    break Err("the scan stopped unexpectedly".into());
                 }
             }
+        };
+        self.end_scan(|target| target.finish(scan));
+    }
+
+    /// Leaves the scanning phase for whatever `then` makes of its target.
+    fn end_scan(&mut self, then: impl FnOnce(Target) -> Phase) {
+        if let Phase::Scanning { target, .. } = std::mem::replace(&mut self.phase, Phase::Picking) {
+            self.phase = then(target);
         }
     }
 }
@@ -186,14 +218,64 @@ fn start_scan(ctx: &egui::Context, root: PathBuf) -> Phase {
     let repaint = ctx.clone();
     let watch = watch::spawn(&root, move || repaint.request_repaint())
         .map_err(|e| format!("Not watching for deletions: {e}"));
+    scan_into(ctx, root, Target::Fresh { watch })
+}
+
+/// Scans the folder in view again, to graft over it in `model`.
+fn start_rescan(ctx: &egui::Context, model: Box<Model>) -> Phase {
+    let dir = model.root;
+    let root = model.tree.path(dir);
+    scan_into(ctx, root, Target::Rescan { model, dir })
+}
+
+fn scan_into(ctx: &egui::Context, root: PathBuf, target: Target) -> Phase {
     let ctx = ctx.clone();
     let rx = scan::spawn(root.clone(), move || ctx.request_repaint());
     Phase::Scanning {
         root,
         rx,
         progress: Progress::default(),
-        watch,
+        started: Instant::now(),
+        target,
     }
+}
+
+/// Bigger buttons with rounder corners and softer fills than egui's defaults.
+fn style_buttons(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        style.spacing.button_padding = Vec2::new(14.0, 7.0);
+        style.spacing.interact_size.y = 32.0;
+        style.spacing.item_spacing.x = 10.0;
+        if let Some(font) = style.text_styles.get_mut(&egui::TextStyle::Button) {
+            font.size = 15.0;
+        }
+        let dark = style.visuals.dark_mode;
+        let w = &mut style.visuals.widgets;
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            state.corner_radius = 8.into();
+        }
+        let (rest, hover, press) = if dark {
+            (
+                Color32::from_gray(52),
+                Color32::from_gray(66),
+                Color32::from_gray(78),
+            )
+        } else {
+            (
+                Color32::from_gray(228),
+                Color32::from_gray(214),
+                Color32::from_gray(200),
+            )
+        };
+        w.inactive.weak_bg_fill = rest;
+        w.inactive.bg_stroke = Stroke::NONE;
+        w.hovered.weak_bg_fill = hover;
+        w.hovered.bg_stroke = Stroke::NONE;
+        w.active.weak_bg_fill = press;
+        w.active.bg_stroke = Stroke::NONE;
+        w.hovered.expansion = 0.0;
+        w.active.expansion = 0.0;
+    });
 }
 
 impl eframe::App for App {
@@ -206,8 +288,10 @@ impl eframe::App for App {
             model.poll_watch();
         }
         let mut open = false;
+        let mut rescan = false;
 
         egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 open = ui.button("Open…").clicked();
                 if let Phase::Ready(model) = &mut self.phase {
@@ -215,9 +299,22 @@ impl eframe::App for App {
                     model.view_controls(ui);
                     ui.separator();
                     model.navigation(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        rescan = ui
+                            .button("Rescan")
+                            .on_hover_text(format!(
+                                "Scan {} again",
+                                model.tree.path(model.root).display()
+                            ))
+                            .clicked();
+                    });
                 }
             });
+            ui.add_space(4.0);
         });
+        if rescan && let Phase::Ready(model) = std::mem::replace(&mut self.phase, Phase::Picking) {
+            self.phase = start_rescan(ui.ctx(), model);
+        }
 
         if let Phase::Ready(model) = &mut self.phase {
             egui::Panel::bottom("status").show(ui, |ui| model.status(ui, &self.volumes));
@@ -238,20 +335,27 @@ impl eframe::App for App {
         }
 
         let mut scan_disk = None;
+        let mut cancel = false;
         egui::CentralPanel::default().show(ui, |ui| match &mut self.phase {
             Phase::Picking => {
                 (scan_disk, open) = start_screen(ui, &self.volumes, None, open);
             }
-            Phase::Scanning { root, progress, .. } => {
-                if scanning(ui, root, progress) {
-                    self.phase = Phase::Picking;
-                }
+            Phase::Scanning {
+                root,
+                progress,
+                started,
+                ..
+            } => {
+                cancel = scanning(ui, root, progress, *started);
             }
             Phase::Ready(model) => model.treemap(ui),
             Phase::Failed(error) => {
                 (scan_disk, open) = start_screen(ui, &self.volumes, Some(error), open);
             }
         });
+        if cancel {
+            self.end_scan(Target::cancel);
+        }
         if let Some(path) = scan_disk {
             self.phase = start_scan(ui.ctx(), path);
         }
@@ -266,9 +370,9 @@ impl eframe::App for App {
     }
 }
 
-/// The disks with their free space, each with a Scan button, and a folder
-/// picker below. Returns the disk to scan, if one was clicked, and whether to
-/// open the folder picker.
+/// Three ways in: the home folder, the startup disk, and every mounted
+/// volume, each card a Scan button, with a folder picker below. Returns the
+/// folder to scan, if a card was clicked, and whether to open the picker.
 fn start_screen(
     ui: &mut egui::Ui,
     disks: &[Volume],
@@ -277,101 +381,194 @@ fn start_screen(
 ) -> (Option<PathBuf>, bool) {
     let mut scan = None;
     let mut open = open;
-    ui.vertical_centered(|ui| {
-        ui.add_space(ui.available_height() / 4.0);
-        if let Some(error) = error {
-            ui.label(RichText::new(format!("Scan failed: {error}")).color(Color32::LIGHT_RED));
-            ui.add_space(12.0);
-        }
-        ui.heading("Disks");
-        ui.add_space(8.0);
-        for disk in disks {
-            if disk_card(ui, disk) {
-                scan = Some(disk.path.clone());
+    let startup = disks.iter().find(|d| d.path == std::path::Path::new("/"));
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() / 8.0).max(24.0));
+            if let Some(error) = error {
+                ui.label(RichText::new(format!("Scan failed: {error}")).color(Color32::LIGHT_RED));
+                ui.add_space(12.0);
             }
-            ui.add_space(8.0);
-        }
-        if disks.is_empty() {
-            ui.label(RichText::new("Reading disks…").weak());
-        }
-        ui.add_space(16.0);
-        open |= ui.button("Choose a folder to scan…").clicked();
+
+            if let Some(home) = std::env::home_dir() {
+                section(ui, "My Home Directory");
+                let path = home.display().to_string();
+                if scan_card(ui, "Home", &path, |_| {}) {
+                    scan = Some(home);
+                }
+            }
+
+            section(ui, "Main Hard Disk");
+            let name = startup.map_or("/", |d| d.name.as_str());
+            if scan_card(ui, name, "/", |ui| match startup {
+                Some(disk) => disk_usage(ui, disk),
+                None => {
+                    ui.label(RichText::new("Reading disk…").weak());
+                }
+            }) {
+                scan = Some(PathBuf::from("/"));
+            }
+
+            section(ui, "All Mountable Volumes");
+            // The startup disk already has its own card above.
+            let others: Vec<&Volume> = disks.iter().filter(|d| Some(*d) != startup).collect();
+            for disk in &others {
+                let name = match disk.removable {
+                    true => format!("{}  ⏏", disk.name),
+                    false => disk.name.clone(),
+                };
+                let path = disk.path.display().to_string();
+                if scan_card(ui, &name, &path, |ui| disk_usage(ui, disk)) {
+                    scan = Some(disk.path.clone());
+                }
+                ui.add_space(8.0);
+            }
+            if disks.is_empty() {
+                ui.label(RichText::new("Reading disks…").weak());
+            } else if others.is_empty() {
+                ui.label(RichText::new("No other volumes mounted").weak());
+            }
+
+            ui.add_space(16.0);
+            open |= ui.button("Choose a folder to scan…").clicked();
+            ui.add_space(24.0);
+        });
     });
     (scan, open)
 }
 
-/// Width of a disk's card on the start screen.
-const DISK_CARD_W: f32 = 420.0;
+/// A start-screen heading, left-aligned over the cards below it.
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(14.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(CARD_W, 0.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(CARD_W);
+            ui.label(RichText::new(title).strong().size(13.0).weak());
+        },
+    );
+    ui.add_space(6.0);
+}
 
-/// One disk as a card: name and Scan button, a bar of how full it is, and
-/// its free space. Returns true when Scan is clicked.
-fn disk_card(ui: &mut egui::Ui, disk: &Volume) -> bool {
+/// Width of a card on the start screen.
+const CARD_W: f32 = 420.0;
+
+/// A card with `name` and a dimmed `detail` on its first line, "Scan" at its
+/// right, and whatever `body` adds below. The whole card is the Scan button;
+/// returns true when it is clicked.
+fn scan_card(
+    ui: &mut egui::Ui,
+    name: &str,
+    detail: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut clicked = false;
+    // A fixed-size allocation is centered by the enclosing centered layout,
+    // and its left-to-right content stays aligned inside it.
+    ui.allocate_ui_with_layout(
+        Vec2::new(CARD_W, 0.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            let mut card = egui::Frame::group(ui.style())
+                .inner_margin(14.0)
+                .corner_radius(10.0)
+                .begin(ui);
+            {
+                let ui = &mut card.content_ui;
+                // Labels that select text would take the card's clicks.
+                ui.style_mut().interaction.selectable_labels = false;
+                ui.set_width(CARD_W - 30.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).strong().size(16.0));
+                    if detail != name {
+                        ui.label(RichText::new(detail).weak());
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Scan")
+                                .size(15.0)
+                                .color(ui.visuals().hyperlink_color),
+                        );
+                    });
+                });
+                body(ui);
+            }
+            let response = card
+                .allocate_space(ui)
+                .interact(Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.hovered() {
+                let hovered = &ui.visuals().widgets.hovered;
+                card.frame.fill = hovered.weak_bg_fill;
+                card.frame.stroke = Stroke::new(1.0, ui.visuals().selection.bg_fill);
+            }
+            card.paint(ui);
+            clicked = response.clicked();
+        },
+    );
+    clicked
+}
+
+/// A bar of how full `disk` is, and its free space.
+fn disk_usage(ui: &mut egui::Ui, disk: &Volume) {
     let used = disk.total.saturating_sub(disk.free) as f32 / disk.total.max(1) as f32;
     let fill = match used {
         u if u >= 0.9 => Color32::from_rgb(0xe0, 0x4f, 0x4f),
         u if u >= 0.8 => Color32::from_rgb(0xe8, 0xa3, 0x3d),
         _ => ui.visuals().selection.bg_fill,
     };
-    let mut clicked = false;
-    // A fixed-size allocation is centered by the enclosing centered layout,
-    // and its left-to-right content stays aligned inside it.
-    ui.allocate_ui_with_layout(
-        Vec2::new(DISK_CARD_W, 0.0),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            egui::Frame::group(ui.style())
-                .inner_margin(12.0)
-                .corner_radius(8.0)
-                .show(ui, |ui| {
-                    ui.set_width(DISK_CARD_W - 26.0);
-                    ui.horizontal(|ui| {
-                        let name = match disk.removable {
-                            true => format!("{}  ⏏", disk.name),
-                            false => disk.name.clone(),
-                        };
-                        ui.label(RichText::new(name).strong().size(15.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            clicked = ui.button("Scan").clicked();
-                        });
-                    });
-                    ui.add(
-                        egui::ProgressBar::new(used)
-                            .desired_height(10.0)
-                            .fill(fill),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label(format!(
-                            "{} free of {}",
-                            human_size(disk.free),
-                            human_size(disk.total)
-                        ));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{:.0}% used", used * 100.0)).weak());
-                        });
-                    });
-                });
-        },
-    );
-    clicked
+    ui.add(egui::ProgressBar::new(used).desired_height(10.0).fill(fill));
+    ui.horizontal(|ui| {
+        ui.label(format!(
+            "{} free of {}",
+            human_size(disk.free),
+            human_size(disk.total)
+        ));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(format!("{:.0}% used", used * 100.0)).weak());
+        });
+    });
 }
 
+/// How long the scanning bar takes to fill most of the way: after this many
+/// seconds it is 63% full, after twice as many 86%, and so on, never quite full.
+const SCAN_BAR_SECS: f32 = 20.0;
+
 /// Returns true when the user cancels.
-fn scanning(ui: &mut egui::Ui, root: &std::path::Path, progress: &Progress) -> bool {
+fn scanning(
+    ui: &mut egui::Ui,
+    root: &std::path::Path,
+    progress: &Progress,
+    started: Instant,
+) -> bool {
     let mut cancel = false;
+    // The scan's length is unknown, so the bar eases toward full with time.
+    let filled = 1.0 - (-started.elapsed().as_secs_f32() / SCAN_BAR_SECS).exp();
+    ui.ctx().request_repaint();
     ui.vertical_centered(|ui| {
         ui.add_space(ui.available_height() / 3.0);
-        ui.spinner();
         ui.heading(format!("Scanning {}", root.display()));
-        ui.label(format!(
-            "{} items, {}{}",
-            progress.entries,
-            human_size(progress.bytes),
-            match progress.errors {
-                0 => String::new(),
-                n => format!(", {n} unreadable"),
-            }
-        ));
-        ui.add(Label::new(RichText::new(progress.current.display().to_string()).weak()).truncate());
+        ui.add_space(12.0);
+        ui.add(
+            egui::ProgressBar::new(filled)
+                .desired_width(420.0)
+                .desired_height(10.0),
+        );
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!(
+                "{} items, {}{}",
+                progress.entries,
+                human_size(progress.bytes),
+                match progress.errors {
+                    0 => String::new(),
+                    n => format!(", {n} unreadable"),
+                }
+            ))
+            .weak(),
+        );
+        ui.add_space(12.0);
         cancel = ui.button("Cancel").clicked();
     });
     cancel
@@ -386,6 +583,7 @@ impl Model {
         let disk = volumes::containing(&tree.root_path).map(|v| v.path);
         Model {
             disk,
+            lightphotos: photos::find_app(),
             palette: Palette::new(&tree.exts),
             tree,
             root: Tree::ROOT,
@@ -419,7 +617,7 @@ impl Model {
                 }
                 Ok(WatchMsg::Overflow) => {
                     self.notice =
-                        Some("Some changes on disk may have been missed; reopen to rescan".into());
+                        Some("Some changes on disk may have been missed; Rescan to refresh".into());
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -460,6 +658,32 @@ impl Model {
         });
     }
 
+    /// Puts a fresh scan of `dir` in place of the old one, keeping the view
+    /// and whatever hidden folders still exist.
+    fn graft(&mut self, dir: NodeId, sub: Tree) {
+        let hidden: Vec<PathBuf> = self
+            .hidden
+            .ids()
+            .iter()
+            .map(|&h| self.tree.path(h))
+            .collect();
+        self.tree.graft(dir, sub);
+        self.hidden = Hidden::default();
+        for path in hidden {
+            if let Some(id) = self.tree.lookup(&path) {
+                self.hidden.hide(&self.tree, id);
+            }
+        }
+        self.root = dir;
+        self.palette = Palette::new(&self.tree.exts);
+        self.selected = None;
+        self.hovered = None;
+        self.confirm_trash = None;
+        self.layout = None;
+        self.transition = None;
+        self.revision += 1;
+    }
+
     fn view_controls(&mut self, ui: &mut egui::Ui) {
         let folders = matches!(self.view, View::Folders { .. });
         if ui.selectable_label(folders, "Folders").clicked() && !folders {
@@ -476,8 +700,9 @@ impl Model {
             if ui.selectable_label(!*city, "2D").clicked() {
                 *city = false;
             }
-            if ui.selectable_label(*city, "3D").clicked() {
+            if ui.selectable_label(*city, "3D").clicked() && !*city {
                 *city = true;
+                *depth = 1;
             }
             ui.add(egui::Slider::new(depth, 1..=MAX_DEPTH).text("depth"));
             if *city && ui.button("Reset view").clicked() {
@@ -853,9 +1078,15 @@ impl Model {
             self.selected = self.hovered;
         }
         if response.double_clicked()
-            && let Some(dir) = self.hovered.and_then(|item| self.zoom_target(item))
+            && let Some(item) = self.hovered
         {
-            self.root = dir;
+            if let Item::Files { .. } = item
+                && let Some(dir) = self.photo_folder(item)
+            {
+                self.open_in_lightphotos(dir);
+            } else if let Some(dir) = self.zoom_target(item) {
+                self.root = dir;
+            }
         }
 
         response.context_menu(|ui| {
@@ -865,6 +1096,12 @@ impl Model {
             };
             ui.label(RichText::new(self.item_name(item)).strong());
             ui.separator();
+            if let Some(dir) = self.photo_folder(item)
+                && ui.button("Open in LightPhotos").clicked()
+            {
+                self.open_in_lightphotos(dir);
+                ui.close();
+            }
             if ui.button("Reveal in Finder").clicked() {
                 if let Err(e) = Command::new("open")
                     .arg("-R")
@@ -930,6 +1167,25 @@ impl Model {
                 (new.key.root, blocks, parts),
             )
         })
+    }
+
+    /// The folder `item` stands for in the folder view, when most of the files
+    /// directly in it are images and LightPhotos is installed to show them.
+    fn photo_folder(&self, item: Item) -> Option<NodeId> {
+        self.lightphotos.as_ref()?;
+        let dir = match (self.view, item) {
+            (View::Folders { .. }, Item::Node(id)) if self.tree.is_dir(id) => id,
+            (View::Folders { .. }, Item::Files { dir, .. }) => dir,
+            _ => return None,
+        };
+        photos::mostly_images(&self.tree, dir).then_some(dir)
+    }
+
+    fn open_in_lightphotos(&mut self, dir: NodeId) {
+        let Some(app) = &self.lightphotos else { return };
+        if let Err(e) = photos::open(app, &self.tree.path(dir)) {
+            self.notice = Some(format!("Could not open LightPhotos: {e}"));
+        }
     }
 
     fn zoom_target(&self, item: Item) -> Option<NodeId> {

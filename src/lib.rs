@@ -3,6 +3,7 @@ pub mod city;
 pub mod color;
 pub mod hidden;
 pub mod layout;
+pub mod photos;
 pub mod render;
 pub mod render3d;
 pub mod scan;
