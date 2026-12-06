@@ -697,8 +697,9 @@ impl Model {
         }
         if let View::Folders { depth, city } = &mut self.view {
             ui.separator();
-            if ui.selectable_label(!*city, "2D").clicked() {
+            if ui.selectable_label(!*city, "2D").clicked() && *city {
                 *city = false;
+                *depth = DEFAULT_DEPTH;
             }
             if ui.selectable_label(*city, "3D").clicked() && !*city {
                 *city = true;
