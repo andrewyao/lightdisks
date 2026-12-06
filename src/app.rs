@@ -161,6 +161,7 @@ pub struct App {
     /// Mounted disks, kept fresh by `volumes_rx`.
     volumes: Vec<Volume>,
     volumes_rx: Receiver<Vec<Volume>>,
+    help: bool,
 }
 
 impl App {
@@ -179,6 +180,7 @@ impl App {
             phase,
             volumes: Vec::new(),
             volumes_rx: volumes::spawn(move || ctx.request_repaint()),
+            help: false,
         }
     }
 
@@ -299,7 +301,11 @@ impl eframe::App for App {
                     model.view_controls(ui);
                     ui.separator();
                     model.navigation(ui);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.help |= ui.button("Help").clicked();
+                    if let Phase::Ready(model) = &self.phase {
+                        ui.separator();
                         rescan = ui
                             .button("Rescan")
                             .on_hover_text(format!(
@@ -307,8 +313,8 @@ impl eframe::App for App {
                                 model.tree.path(model.root).display()
                             ))
                             .clicked();
-                    });
-                }
+                    }
+                });
             });
             ui.add_space(4.0);
         });
@@ -363,11 +369,94 @@ impl eframe::App for App {
         if let Phase::Ready(model) = &mut self.phase {
             model.trash_dialog(ui.ctx());
         }
+        if self.help {
+            self.help = help_window(ui.ctx());
+        }
 
         if open && let Some(path) = pick_folder() {
             self.phase = start_scan(ui.ctx(), path);
         }
     }
+}
+
+/// How to use the app, by topic. Returns false once closed.
+fn help_window(ctx: &egui::Context) -> bool {
+    const SECTIONS: [(&str, &str); 10] = [
+        (
+            "Getting started",
+            "Click a card on the start screen to scan your home folder, the main hard disk, \
+             or another mounted volume. \"Choose a folder to scan…\" or Open… in the toolbar \
+             scans any folder. Cancel stops a scan in progress.",
+        ),
+        (
+            "Folders and File types",
+            "Folders shows each folder as a box sized by the space it takes, with its \
+             subfolders nested inside. File types colors every file by its extension; the \
+             list at the right names the biggest types.",
+        ),
+        (
+            "2D and 3D",
+            "2D draws flat boxes. 3D raises the folders into a city: a building's style shows \
+             what kind of files it holds, and older buildings are darker. The depth slider sets \
+             how many levels of subfolders are shown. 3D starts at depth 1, 2D at depth 2.",
+        ),
+        (
+            "Moving around",
+            "Click an item to select it. Double-click a folder to open it. Up, or any folder \
+             in the path at the top, goes back out. In File types, double-clicking a file opens \
+             the folder in view that holds it.",
+        ),
+        (
+            "3D camera",
+            "Drag to turn the city. Shift-drag, or drag with the middle button, to move it. \
+             Scroll or pinch to zoom. Reset view puts the camera back. Hover over a building \
+             to see its size, file count and when it last changed.",
+        ),
+        (
+            "Hiding",
+            "Right-click a folder and choose Hide to leave it out of the map and the totals. \
+             Hidden folders are listed at the bottom right, where Restore brings them back.",
+        ),
+        (
+            "Moving to Trash",
+            "Right-click an item and choose Move to Trash…. After you confirm, it goes to the \
+             Trash. Files deleted on disk in other ways drop off the map on their own.",
+        ),
+        (
+            "Rescan",
+            "Rescan reads the folder in view from disk again, keeping the folders you hid.",
+        ),
+        (
+            "LightPhotos",
+            "When LightPhotos is installed, folders that are mostly images get Open in \
+             LightPhotos in the right-click menu. In Folders, double-clicking the (files) box \
+             of such a folder opens it too.",
+        ),
+        (
+            "Status bar",
+            "The bottom bar shows the size, share of the view and path of the item under the \
+             pointer or the selected one, or the total when there is none. Notices and \
+             unreadable items appear there too, with the disk's free space at the right.",
+        ),
+    ];
+    let mut close = false;
+    let modal = Modal::new(Id::new("help")).show(ctx, |ui| {
+        ui.set_max_width(520.0);
+        ui.heading("Help");
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .max_height(ctx.content_rect().height() * 0.7)
+            .show(ui, |ui| {
+                for (heading, body) in SECTIONS {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(heading).strong());
+                    ui.add(Label::new(body).wrap());
+                }
+            });
+        ui.add_space(12.0);
+        close = ui.button("Close").clicked();
+    });
+    !(close || modal.should_close())
 }
 
 /// Three ways in: the home folder, the startup disk, and every mounted
