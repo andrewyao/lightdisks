@@ -2,6 +2,7 @@ pub mod app;
 pub mod city;
 pub mod color;
 pub mod hidden;
+pub mod i18n;
 pub mod layout;
 pub mod photos;
 pub mod render;

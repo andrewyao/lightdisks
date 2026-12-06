@@ -17,6 +17,7 @@ use crate::city::{self, Block, Camera, District, Morph, Part, Projection, Street
 use crate::color::{self, OTHER, Palette, Rgb};
 use crate::hidden::Hidden;
 use crate::human_size;
+use crate::i18n::{self, Lang, fill, t};
 use crate::layout::{self, FolderTile, Item, Rect, Tile};
 use crate::photos;
 use crate::render::{self, Raster};
@@ -76,7 +77,7 @@ impl Target {
                 Phase::Ready(model)
             }
             (Target::Rescan { mut model, .. }, Err(e)) => {
-                model.notice = Some(format!("Rescan failed: {e}"));
+                model.notice = Some(fill(t().rescan_failed, &[&e]));
                 Phase::Ready(model)
             }
         }
@@ -166,11 +167,13 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+        i18n::set(i18n::preferred());
         // Without a folder, the start screen offers the disks and a folder picker.
         let phase = match path {
             Some(path) => start_scan(&cc.egui_ctx, path),
             None => Phase::Picking,
         };
+        add_fallback_fonts(&cc.egui_ctx);
         style_buttons(&cc.egui_ctx);
         if let Some(state) = &cc.wgpu_render_state {
             render3d::install(state);
@@ -195,7 +198,7 @@ impl App {
                 Ok(ScanMsg::Failed(e)) => break Err(e),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
-                    break Err("the scan stopped unexpectedly".into());
+                    break Err(t().scan_stopped.into());
                 }
             }
         };
@@ -212,14 +215,14 @@ impl App {
 
 fn pick_folder() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .set_title("Choose a folder to scan")
+        .set_title(t().choose_folder_title)
         .pick_folder()
 }
 
 fn start_scan(ctx: &egui::Context, root: PathBuf) -> Phase {
     let repaint = ctx.clone();
     let watch = watch::spawn(&root, move || repaint.request_repaint())
-        .map_err(|e| format!("Not watching for deletions: {e}"));
+        .map_err(|e| fill(t().not_watching, &[&e]));
     scan_into(ctx, root, Target::Fresh { watch })
 }
 
@@ -239,6 +242,60 @@ fn scan_into(ctx: &egui::Context, root: PathBuf, target: Target) -> Phase {
         progress: Progress::default(),
         started: Instant::now(),
         target,
+    }
+}
+
+/// egui's own fonts have no Chinese, Japanese or Korean glyphs, so the
+/// system's fonts for them follow as fallbacks.
+fn add_fallback_fonts(ctx: &egui::Context) {
+    // Hiragino's glyphs sit high beside egui's Latin font, so they are
+    // nudged down to share its baseline.
+    const FONTS: [(&str, &str, f32); 2] = [
+        (
+            "hiragino-sans-gb",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            0.18,
+        ),
+        (
+            "apple-sd-gothic-neo",
+            "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+            0.0,
+        ),
+    ];
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, path, y_offset_factor) in FONTS {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let data = egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
+            y_offset_factor,
+            ..Default::default()
+        });
+        fonts.font_data.insert(name.into(), Arc::new(data));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push(name.into());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// A menu of the languages, each in its own name. A choice is saved for
+/// later launches.
+fn language_picker(ui: &mut egui::Ui) {
+    let mut lang = i18n::current();
+    egui::ComboBox::from_id_salt("language")
+        .selected_text(lang.native_name())
+        .show_ui(ui, |ui| {
+            for choice in Lang::ALL {
+                ui.selectable_value(&mut lang, choice, choice.native_name());
+            }
+        })
+        .response
+        .on_hover_text(t().language);
+    if lang != i18n::current() {
+        i18n::set(lang);
+        // The choice still holds for this session if it cannot be saved.
+        let _ = i18n::save(lang);
     }
 }
 
@@ -294,25 +351,29 @@ impl eframe::App for App {
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                open = ui.button("Open…").clicked();
-                if let Phase::Ready(model) = &mut self.phase {
+            // Laid out right to left first so a long path can't run under it.
+            let row = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
+            let right_first = egui::Layout::right_to_left(egui::Align::Center);
+            ui.allocate_ui_with_layout(row, right_first, |ui| {
+                self.help |= ui.button(t().help).clicked();
+                language_picker(ui);
+                if let Phase::Ready(model) = &self.phase {
                     ui.separator();
-                    model.view_controls(ui);
-                    ui.separator();
-                    model.navigation(ui);
+                    rescan = ui
+                        .button(t().rescan)
+                        .on_hover_text(fill(
+                            t().rescan_tip,
+                            &[&model.tree.path(model.root).display()],
+                        ))
+                        .clicked();
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.help |= ui.button("Help").clicked();
-                    if let Phase::Ready(model) = &self.phase {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    open = ui.button(t().open).clicked();
+                    if let Phase::Ready(model) = &mut self.phase {
                         ui.separator();
-                        rescan = ui
-                            .button("Rescan")
-                            .on_hover_text(format!(
-                                "Scan {} again",
-                                model.tree.path(model.root).display()
-                            ))
-                            .clicked();
+                        model.view_controls(ui);
+                        ui.separator();
+                        model.navigation(ui);
                     }
                 });
             });
@@ -381,80 +442,35 @@ impl eframe::App for App {
 
 /// How to use the app, by topic. Returns false once closed.
 fn help_window(ctx: &egui::Context) -> bool {
-    const SECTIONS: [(&str, &str); 10] = [
-        (
-            "Getting started",
-            "Click a card on the start screen to scan your home folder, the main hard disk, \
-             or another mounted volume. \"Choose a folder to scan…\" or Open… in the toolbar \
-             scans any folder. Cancel stops a scan in progress.",
-        ),
-        (
-            "Folders and File types",
-            "Folders shows each folder as a box sized by the space it takes, with its \
-             subfolders nested inside. File types colors every file by its extension; the \
-             list at the right names the biggest types.",
-        ),
-        (
-            "2D and 3D",
-            "2D draws flat boxes. 3D raises the folders into a city: a building's style shows \
-             what kind of files it holds, and older buildings are darker. The depth slider sets \
-             how many levels of subfolders are shown. 3D starts at depth 1, 2D at depth 2.",
-        ),
-        (
-            "Moving around",
-            "Click an item to select it. Double-click a folder to open it. Up, or any folder \
-             in the path at the top, goes back out. In File types, double-clicking a file opens \
-             the folder in view that holds it.",
-        ),
-        (
-            "3D camera",
-            "Drag to turn the city. Shift-drag, or drag with the middle button, to move it. \
-             Scroll or pinch to zoom. Reset view puts the camera back. Hover over a building \
-             to see its size, file count and when it last changed.",
-        ),
-        (
-            "Hiding",
-            "Right-click a folder and choose Hide to leave it out of the map and the totals. \
-             Hidden folders are listed at the bottom right, where Restore brings them back.",
-        ),
-        (
-            "Moving to Trash",
-            "Right-click an item and choose Move to Trash…. After you confirm, it goes to the \
-             Trash. Files deleted on disk in other ways drop off the map on their own.",
-        ),
-        (
-            "Rescan",
-            "Rescan reads the folder in view from disk again, keeping the folders you hid.",
-        ),
-        (
-            "LightPhotos",
-            "When LightPhotos is installed, folders that are mostly images get Open in \
-             LightPhotos in the right-click menu. In Folders, double-clicking the (files) box \
-             of such a folder opens it too.",
-        ),
-        (
-            "Status bar",
-            "The bottom bar shows the size, share of the view and path of the item under the \
-             pointer or the selected one, or the total when there is none. Notices and \
-             unreadable items appear there too, with the disk's free space at the right.",
-        ),
+    let t = t();
+    let sections = [
+        (t.help_start_title, t.help_start),
+        (t.help_views_title, t.help_views),
+        (t.help_dims_title, t.help_dims),
+        (t.help_moving_title, t.help_moving),
+        (t.help_camera_title, t.help_camera),
+        (t.help_hide_title, t.help_hide),
+        (t.help_trash_title, t.help_trash),
+        (t.help_rescan_title, t.help_rescan),
+        (t.help_lightphotos_title, t.help_lightphotos),
+        (t.help_status_title, t.help_status),
     ];
     let mut close = false;
     let modal = Modal::new(Id::new("help")).show(ctx, |ui| {
         ui.set_max_width(520.0);
-        ui.heading("Help");
+        ui.heading(t.help_title);
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .max_height(ctx.content_rect().height() * 0.7)
             .show(ui, |ui| {
-                for (heading, body) in SECTIONS {
+                for (heading, body) in sections {
                     ui.add_space(8.0);
                     ui.label(RichText::new(heading).strong());
                     ui.add(Label::new(body).wrap());
                 }
             });
         ui.add_space(12.0);
-        close = ui.button("Close").clicked();
+        close = ui.button(t.close).clicked();
     });
     !(close || modal.should_close())
 }
@@ -475,30 +491,30 @@ fn start_screen(
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() / 8.0).max(24.0));
             if let Some(error) = error {
-                ui.label(RichText::new(format!("Scan failed: {error}")).color(Color32::LIGHT_RED));
+                ui.label(RichText::new(fill(t().scan_failed, &[&error])).color(Color32::LIGHT_RED));
                 ui.add_space(12.0);
             }
 
             if let Some(home) = std::env::home_dir() {
-                section(ui, "My Home Directory");
+                section(ui, t().home_section);
                 let path = home.display().to_string();
-                if scan_card(ui, "Home", &path, |_| {}) {
+                if scan_card(ui, t().home, &path, |_| {}) {
                     scan = Some(home);
                 }
             }
 
-            section(ui, "Main Hard Disk");
+            section(ui, t().main_disk_section);
             let name = startup.map_or("/", |d| d.name.as_str());
             if scan_card(ui, name, "/", |ui| match startup {
                 Some(disk) => disk_usage(ui, disk),
                 None => {
-                    ui.label(RichText::new("Reading disk…").weak());
+                    ui.label(RichText::new(t().reading_disk).weak());
                 }
             }) {
                 scan = Some(PathBuf::from("/"));
             }
 
-            section(ui, "All Mountable Volumes");
+            section(ui, t().volumes_section);
             // The startup disk already has its own card above.
             let others: Vec<&Volume> = disks.iter().filter(|d| Some(*d) != startup).collect();
             for disk in &others {
@@ -513,13 +529,13 @@ fn start_screen(
                 ui.add_space(8.0);
             }
             if disks.is_empty() {
-                ui.label(RichText::new("Reading disks…").weak());
+                ui.label(RichText::new(t().reading_disks).weak());
             } else if others.is_empty() {
-                ui.label(RichText::new("No other volumes mounted").weak());
+                ui.label(RichText::new(t().no_other_volumes).weak());
             }
 
             ui.add_space(16.0);
-            open |= ui.button("Choose a folder to scan…").clicked();
+            open |= ui.button(t().choose_folder).clicked();
             ui.add_space(24.0);
         });
     });
@@ -575,7 +591,7 @@ fn scan_card(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("Scan")
+                            RichText::new(t().scan)
                                 .size(15.0)
                                 .color(ui.visuals().hyperlink_color),
                         );
@@ -602,20 +618,21 @@ fn scan_card(
 /// A bar of how full `disk` is, and its free space.
 fn disk_usage(ui: &mut egui::Ui, disk: &Volume) {
     let used = disk.total.saturating_sub(disk.free) as f32 / disk.total.max(1) as f32;
-    let fill = match used {
+    let bar = match used {
         u if u >= 0.9 => Color32::from_rgb(0xe0, 0x4f, 0x4f),
         u if u >= 0.8 => Color32::from_rgb(0xe8, 0xa3, 0x3d),
         _ => ui.visuals().selection.bg_fill,
     };
-    ui.add(egui::ProgressBar::new(used).desired_height(10.0).fill(fill));
+    ui.add(egui::ProgressBar::new(used).desired_height(10.0).fill(bar));
     ui.horizontal(|ui| {
-        ui.label(format!(
-            "{} free of {}",
-            human_size(disk.free),
-            human_size(disk.total)
+        ui.label(fill(
+            t().free_of,
+            &[&human_size(disk.free), &human_size(disk.total)],
         ));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(format!("{:.0}% used", used * 100.0)).weak());
+            ui.label(
+                RichText::new(fill(t().percent_used, &[&format!("{:.0}", used * 100.0)])).weak(),
+            );
         });
     });
 }
@@ -637,7 +654,7 @@ fn scanning(
     ui.ctx().request_repaint();
     ui.vertical_centered(|ui| {
         ui.add_space(ui.available_height() / 3.0);
-        ui.heading(format!("Scanning {}", root.display()));
+        ui.heading(fill(t().scanning, &[&root.display()]));
         ui.add_space(12.0);
         ui.add(
             egui::ProgressBar::new(filled)
@@ -646,19 +663,20 @@ fn scanning(
         );
         ui.add_space(8.0);
         ui.label(
-            RichText::new(format!(
-                "{} items, {}{}",
-                progress.entries,
-                human_size(progress.bytes),
-                match progress.errors {
-                    0 => String::new(),
-                    n => format!(", {n} unreadable"),
-                }
-            ))
+            RichText::new(match progress.errors {
+                0 => fill(
+                    t().scan_progress,
+                    &[&progress.entries, &human_size(progress.bytes)],
+                ),
+                n => fill(
+                    t().scan_progress_unreadable,
+                    &[&progress.entries, &human_size(progress.bytes), &n],
+                ),
+            })
             .weak(),
         );
         ui.add_space(12.0);
-        cancel = ui.button("Cancel").clicked();
+        cancel = ui.button(t().cancel).clicked();
     });
     cancel
 }
@@ -705,8 +723,7 @@ impl Model {
                     gone.extend(paths.iter().filter_map(|p| self.tree.lookup(p)));
                 }
                 Ok(WatchMsg::Overflow) => {
-                    self.notice =
-                        Some("Some changes on disk may have been missed; Rescan to refresh".into());
+                    self.notice = Some(t().missed_changes.into());
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -775,13 +792,13 @@ impl Model {
 
     fn view_controls(&mut self, ui: &mut egui::Ui) {
         let folders = matches!(self.view, View::Folders { .. });
-        if ui.selectable_label(folders, "Folders").clicked() && !folders {
+        if ui.selectable_label(folders, t().folders).clicked() && !folders {
             self.view = View::Folders {
                 depth: DEFAULT_DEPTH,
                 city: false,
             };
         }
-        if ui.selectable_label(!folders, "File types").clicked() {
+        if ui.selectable_label(!folders, t().file_types).clicked() {
             self.view = View::FileTypes;
         }
         if let View::Folders { depth, city } = &mut self.view {
@@ -794,8 +811,8 @@ impl Model {
                 *city = true;
                 *depth = 1;
             }
-            ui.add(egui::Slider::new(depth, 1..=MAX_DEPTH).text("depth"));
-            if *city && ui.button("Reset view").clicked() {
+            ui.add(egui::Slider::new(depth, 1..=MAX_DEPTH).text(t().depth));
+            if *city && ui.button(t().reset_view).clicked() {
                 self.camera = Camera::default();
             }
         }
@@ -804,14 +821,14 @@ impl Model {
     fn item_name(&self, item: Item) -> &str {
         match item {
             Item::Node(id) => &self.tree.node(id).name,
-            Item::Files { .. } => "(files)",
+            Item::Files { .. } => t().files_item,
         }
     }
 
     fn navigation(&mut self, ui: &mut egui::Ui) {
         let parent = self.tree.node(self.root).parent;
         if ui
-            .add_enabled(parent.is_some(), egui::Button::new("Up"))
+            .add_enabled(parent.is_some(), egui::Button::new(t().up))
             .clicked()
         {
             self.root = parent.unwrap_or(self.root);
@@ -819,17 +836,24 @@ impl Model {
         ui.separator();
         let mut crumbs: Vec<NodeId> = self.tree.ancestors(self.root).collect();
         crumbs.reverse();
-        for (i, &crumb) in crumbs.iter().enumerate() {
-            if i > 0 {
-                ui.label("›");
-            }
-            if ui
-                .selectable_label(crumb == self.root, &*self.tree.node(crumb).name)
-                .clicked()
-            {
-                self.root = crumb;
-            }
-        }
+        // Scrolled to the end, so the folder in view shows when the path is long.
+        egui::ScrollArea::horizontal()
+            .stick_to_right(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (i, &crumb) in crumbs.iter().enumerate() {
+                        if i > 0 {
+                            ui.label("›");
+                        }
+                        if ui
+                            .selectable_label(crumb == self.root, &*self.tree.node(crumb).name)
+                            .clicked()
+                        {
+                            self.root = crumb;
+                        }
+                    }
+                });
+            });
     }
 
     fn status(&self, ui: &mut egui::Ui, volumes: &[Volume]) {
@@ -840,7 +864,7 @@ impl Model {
                 .as_ref()
                 .and_then(|d| volumes.iter().find(|v| &v.path == d));
             if let Some(disk) = disk {
-                ui.label(format!("{}: {} free", disk.name, human_size(disk.free)));
+                ui.label(fill(t().disk_free, &[&disk.name, &human_size(disk.free)]));
                 ui.separator();
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -856,7 +880,7 @@ impl Model {
                 ui.separator();
             }
             if self.tree.errors > 0 {
-                ui.label(format!("{} unreadable", self.tree.errors));
+                ui.label(fill(t().unreadable, &[&self.tree.errors]));
                 ui.separator();
             }
             match self.hovered.or(self.selected) {
@@ -869,14 +893,15 @@ impl Model {
                     }
                     let mut path = self.tree.path(item.node()).display().to_string();
                     if let Item::Files { .. } = item {
-                        path.push_str("  (files)");
+                        path.push_str("  ");
+                        path.push_str(t().files_item);
                     }
                     ui.add(Label::new(path).truncate());
                 }
                 None => {
-                    ui.label(format!(
-                        "{} total",
-                        human_size(self.hidden.size(&self.tree, self.root))
+                    ui.label(fill(
+                        t().total,
+                        &[&human_size(self.hidden.size(&self.tree, self.root))],
                     ));
                 }
             }
@@ -884,7 +909,7 @@ impl Model {
     }
 
     fn legend(&self, ui: &mut egui::Ui) {
-        ui.heading("File types");
+        ui.heading(t().file_types);
         ui.add_space(4.0);
         let exts = &self.tree.exts;
         let mut shown = 0;
@@ -896,13 +921,13 @@ impl Model {
                     let bytes = exts.bytes[ext.0 as usize];
                     shown += bytes;
                     let name = match exts.name(ext) {
-                        "" => "(no extension)".to_string(),
+                        "" => t().no_extension.to_string(),
                         name => format!(".{name}"),
                     };
                     legend_row(ui, self.palette.ext(ext), &name, bytes);
                 }
                 let total: u64 = exts.bytes.iter().sum();
-                legend_row(ui, OTHER, "Other", total - shown);
+                legend_row(ui, OTHER, t().other, total - shown);
             });
     }
 
@@ -942,7 +967,7 @@ impl Model {
 
     fn hidden_list(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        ui.heading("Hidden");
+        ui.heading(t().hidden);
         ui.add_space(4.0);
         let mut restore = Vec::new();
         egui::ScrollArea::vertical()
@@ -957,14 +982,14 @@ impl Model {
                             ui.label(shorten(&node.name))
                                 .on_hover_text(self.tree.path(id).display().to_string());
                             ui.label(human_size(node.size));
-                            if ui.button("Restore").clicked() {
+                            if ui.button(t().restore).clicked() {
                                 restore.push(id);
                             }
                             ui.end_row();
                         }
                     });
             });
-        if self.hidden.ids().len() >= 2 && ui.button("Restore all").clicked() {
+        if self.hidden.ids().len() >= 2 && ui.button(t().restore_all).clicked() {
             restore = self.hidden.ids().to_vec();
         }
         if !restore.is_empty() {
@@ -1132,13 +1157,15 @@ impl Model {
                 roof_signs(&painter, &self.tree, blocks, parts, roofs, &projection);
                 if let (Some(i), Some(p)) = (hovered, pointer) {
                     let b = &blocks[i];
-                    let label = format!(
-                        "{}\n{}\n{}  ·  {} files\nchanged {}",
-                        self.item_name(b.item),
-                        district_name(b.district),
-                        human_size(b.item.bytes(&self.tree, &self.hidden)),
-                        b.files,
-                        age_text(b.age_days),
+                    let label = fill(
+                        t().building,
+                        &[
+                            &self.item_name(b.item),
+                            &district_name(b.district),
+                            &human_size(b.item.bytes(&self.tree, &self.hidden)),
+                            &b.files,
+                            &age_text(b.age_days),
+                        ],
                     );
                     hover_label(&painter, p, label);
                 }
@@ -1187,24 +1214,24 @@ impl Model {
             ui.label(RichText::new(self.item_name(item)).strong());
             ui.separator();
             if let Some(dir) = self.photo_folder(item)
-                && ui.button("Open in LightPhotos").clicked()
+                && ui.button(t().open_in_lightphotos).clicked()
             {
                 self.open_in_lightphotos(dir);
                 ui.close();
             }
-            if ui.button("Reveal in Finder").clicked() {
+            if ui.button(t().reveal_in_finder).clicked() {
                 if let Err(e) = Command::new("open")
                     .arg("-R")
                     .arg(self.tree.path(item.node()))
                     .spawn()
                 {
-                    self.notice = Some(format!("Could not open Finder: {e}"));
+                    self.notice = Some(fill(t().finder_failed, &[&e]));
                 }
                 ui.close();
             }
             let hide = ui.add_enabled(
                 matches!(item, Item::Node(id) if self.tree.is_dir(id)),
-                egui::Button::new("Hide"),
+                egui::Button::new(t().hide),
             );
             if hide.clicked() {
                 let id = item.node();
@@ -1217,7 +1244,7 @@ impl Model {
             }
             let trash = ui.add_enabled(
                 matches!(item, Item::Node(_)),
-                egui::Button::new("Move to Trash…"),
+                egui::Button::new(t().move_to_trash_menu),
             );
             if trash.clicked() {
                 self.confirm_trash = Some(item.node());
@@ -1274,7 +1301,7 @@ impl Model {
     fn open_in_lightphotos(&mut self, dir: NodeId) {
         let Some(app) = &self.lightphotos else { return };
         if let Err(e) = photos::open(app, &self.tree.path(dir)) {
-            self.notice = Some(format!("Could not open LightPhotos: {e}"));
+            self.notice = Some(fill(t().lightphotos_failed, &[&e]));
         }
     }
 
@@ -1387,16 +1414,16 @@ impl Model {
         let mut cancelled = false;
         let modal = Modal::new(Id::new("confirm-trash")).show(ctx, |ui| {
             ui.set_max_width(420.0);
-            ui.heading("Move to Trash?");
+            ui.heading(t().trash_title);
             ui.add(Label::new(path.display().to_string()).wrap());
-            ui.label(format!(
-                "{} will be moved to the Trash.",
-                human_size(self.tree.node(target).size)
+            ui.label(fill(
+                t().trash_body,
+                &[&human_size(self.tree.node(target).size)],
             ));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                confirmed = ui.button("Move to Trash").clicked();
-                cancelled = ui.button("Cancel").clicked();
+                confirmed = ui.button(t().move_to_trash).clicked();
+                cancelled = ui.button(t().cancel).clicked();
             });
         });
         if cancelled || modal.should_close() {
@@ -1411,7 +1438,7 @@ impl Model {
                 self.forget(&[target]);
                 self.notice = None;
             }
-            Err(e) => self.notice = Some(format!("Could not move to Trash: {e}")),
+            Err(e) => self.notice = Some(fill(t().trash_failed, &[&e])),
         }
     }
 }
@@ -1726,12 +1753,12 @@ fn hover_label(painter: &Painter, pointer: Pos2, text: String) {
 
 fn district_name(d: District) -> &'static str {
     match d {
-        District::Office => "Office (programs)",
-        District::Entertainment => "Entertainment (video, audio)",
-        District::Gallery => "Gallery & park (images)",
-        District::Warehouse => "Warehouse (data, archives)",
-        District::Residential => "Residential (text, code)",
-        District::Mixed => "Mixed use",
+        District::Office => t().district_office,
+        District::Entertainment => t().district_entertainment,
+        District::Gallery => t().district_gallery,
+        District::Warehouse => t().district_warehouse,
+        District::Residential => t().district_residential,
+        District::Mixed => t().district_mixed,
     }
 }
 
@@ -1753,25 +1780,20 @@ fn district_legend(ui: &mut egui::Ui) {
             ui.end_row();
         }
     });
-    ui.label(
-        RichText::new(
-            "A building takes the kind most of its files are. Older buildings are darker. \
-             Roofs are tinted by the folder colors below.",
-        )
-        .weak(),
-    );
+    ui.label(RichText::new(t().district_note).weak());
     ui.separator();
 }
 
 fn age_text(days: f32) -> String {
-    let plural = |n: f32, unit: &str| {
+    let ago = |n: f32, one: &str, many: &str| {
         let n = n.floor() as u64;
-        format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+        fill(if n == 1 { one } else { many }, &[&n])
     };
+    let t = t();
     match days {
-        d if d < 1.0 => "today".into(),
-        d if d < 60.0 => plural(d, "day"),
-        d if d < 730.0 => plural(d / 30.44, "month"),
-        d => plural(d / 365.25, "year"),
+        d if d < 1.0 => t.today.into(),
+        d if d < 60.0 => ago(d, t.day_ago, t.days_ago),
+        d if d < 730.0 => ago(d / 30.44, t.month_ago, t.months_ago),
+        d => ago(d / 365.25, t.year_ago, t.years_ago),
     }
 }
