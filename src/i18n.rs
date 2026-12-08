@@ -112,6 +112,8 @@ text! {
     choose_folder_title,
     help,
     help_title,
+    menu_bar,
+    menu_bar_tip,
     close,
     language,
     rescan,
@@ -195,6 +197,8 @@ text! {
     help_lightphotos,
     help_status_title,
     help_status,
+    help_menu_bar_title,
+    help_menu_bar,
 }
 
 /// `template` with each `{}` replaced by the next of `args`, in order.

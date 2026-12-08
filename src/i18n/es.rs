@@ -5,6 +5,8 @@ pub static TEXT: Text = Text {
     choose_folder_title: "Selecciona una carpeta para analizar",
     help: "Ayuda",
     help_title: "Cómo usar lightdisks",
+    menu_bar: "Barra de menús",
+    menu_bar_tip: "Muestra el espacio disponible del disco de arranque en la barra de menús, incluso con LightDisks cerrado. Haz clic para abrir LightDisks.",
     close: "Cerrar",
     language: "Idioma",
     rescan: "Volver a analizar",
@@ -115,4 +117,6 @@ pub static TEXT: Text = Text {
                   ítem bajo el puntero o del seleccionado, o el total si no hay ninguno. Los \
                   avisos y los ítems ilegibles también aparecen ahí, con el espacio disponible del \
                   disco a la derecha.",
+    help_menu_bar_title: "Barra de menús",
+    help_menu_bar: "«Barra de menús» en la barra de herramientas muestra el icono de LightDisks y el espacio disponible del disco de arranque en la barra de menús. Se actualiza cada minuto, se inicia al iniciar sesión y permanece con LightDisks cerrado; haz clic para abrir LightDisks. Desactiva «Barra de menús» para quitarlo.",
 };

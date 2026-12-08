@@ -19,6 +19,7 @@ use crate::hidden::Hidden;
 use crate::human_size;
 use crate::i18n::{self, Lang, fill, t};
 use crate::layout::{self, FolderTile, Item, Rect, Tile};
+use crate::menubar;
 use crate::photos;
 use crate::render::{self, Raster};
 use crate::render3d::{self, Scene};
@@ -163,6 +164,9 @@ pub struct App {
     volumes: Vec<Volume>,
     volumes_rx: Receiver<Vec<Volume>>,
     help: bool,
+    /// Whether the menu bar item is on; `None` when it can't be, outside a
+    /// bundle or before macOS 13.
+    menu_bar: Option<bool>,
 }
 
 impl App {
@@ -184,6 +188,7 @@ impl App {
             volumes: Vec::new(),
             volumes_rx: volumes::spawn(move || ctx.request_repaint()),
             help: false,
+            menu_bar: menubar::available().then(menubar::enabled),
         }
     }
 
@@ -357,6 +362,17 @@ impl eframe::App for App {
             ui.allocate_ui_with_layout(row, right_first, |ui| {
                 self.help |= ui.button(t().help).clicked();
                 language_picker(ui);
+                if let Some(on) = &mut self.menu_bar {
+                    let toggle = ui
+                        .toggle_value(on, t().menu_bar)
+                        .on_hover_text(t().menu_bar_tip);
+                    if toggle.changed()
+                        && let Err(e) = menubar::set_enabled(*on)
+                    {
+                        eprintln!("lightdisks: menu bar item: {e}");
+                        *on = menubar::enabled();
+                    }
+                }
                 if let Phase::Ready(model) = &self.phase {
                     ui.separator();
                     rescan = ui
@@ -454,6 +470,7 @@ fn help_window(ctx: &egui::Context) -> bool {
         (t.help_rescan_title, t.help_rescan),
         (t.help_lightphotos_title, t.help_lightphotos),
         (t.help_status_title, t.help_status),
+        (t.help_menu_bar_title, t.help_menu_bar),
     ];
     let mut close = false;
     let modal = Modal::new(Id::new("help")).show(ctx, |ui| {

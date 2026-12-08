@@ -5,6 +5,8 @@ pub static TEXT: Text = Text {
     choose_folder_title: "스캔할 폴더 선택",
     help: "도움말",
     help_title: "lightdisks 사용법",
+    menu_bar: "메뉴 막대",
+    menu_bar_tip: "LightDisks가 닫혀 있어도 메뉴 막대에 시동 디스크의 사용 가능 공간을 표시합니다. 클릭하면 LightDisks가 열립니다.",
     close: "닫기",
     language: "언어",
     rescan: "다시 스캔",
@@ -106,4 +108,6 @@ pub static TEXT: Text = Text {
     help_status: "하단 막대에는 포인터 아래 항목이나 선택한 항목의 크기, 보기에서 차지하는 비율, \
                   경로가 표시되며, 없으면 합계가 표시됩니다. 알림과 읽을 수 없는 항목도 여기에 \
                   표시되고, 오른쪽에는 디스크의 사용 가능 공간이 표시됩니다.",
+    help_menu_bar_title: "메뉴 막대",
+    help_menu_bar: "도구 막대의 메뉴 막대를 켜면 메뉴 막대에 LightDisks 아이콘과 시동 디스크의 사용 가능 공간이 표시됩니다. 1분마다 갱신되고, 로그인할 때 시작되며, LightDisks를 닫아도 남아 있습니다. 클릭하면 LightDisks가 열립니다. 메뉴 막대를 끄면 사라집니다.",
 };

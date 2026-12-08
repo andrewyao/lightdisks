@@ -5,6 +5,8 @@ pub static TEXT: Text = Text {
     choose_folder_title: "Choose a folder to scan",
     help: "Help",
     help_title: "How to use lightdisks",
+    menu_bar: "Menu bar",
+    menu_bar_tip: "Show the startup disk's free space in the menu bar, even when LightDisks is closed. Click it to open LightDisks.",
     close: "Close",
     language: "Language",
     rescan: "Rescan",
@@ -106,4 +108,6 @@ pub static TEXT: Text = Text {
     help_status: "The bottom bar shows the size, share of the view and path of the item under \
                   the pointer or the selected one, or the total when there is none. Notices and \
                   unreadable items appear there too, with the disk's free space at the right.",
+    help_menu_bar_title: "Menu bar",
+    help_menu_bar: "Menu bar in the toolbar puts the LightDisks icon and the startup disk's free space in the menu bar. It refreshes every minute, starts at login and stays while LightDisks is closed; click it to open LightDisks. Turn Menu bar off to remove it.",
 };

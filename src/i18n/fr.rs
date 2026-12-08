@@ -5,6 +5,8 @@ pub static TEXT: Text = Text {
     choose_folder_title: "Choisissez un dossier à analyser",
     help: "Aide",
     help_title: "Utiliser lightdisks",
+    menu_bar: "Barre des menus",
+    menu_bar_tip: "Affiche l’espace disponible du disque de démarrage dans la barre des menus, même lorsque LightDisks est fermé. Cliquez dessus pour ouvrir LightDisks.",
     close: "Fermer",
     language: "Langue",
     rescan: "Réanalyser",
@@ -116,4 +118,6 @@ pub static TEXT: Text = Text {
                   sous le pointeur ou sélectionné, ou le total s’il n’y en a pas. Les avis et les \
                   éléments illisibles y apparaissent aussi, avec l’espace disponible du disque à \
                   droite.",
+    help_menu_bar_title: "Barre des menus",
+    help_menu_bar: "« Barre des menus » dans la barre d’outils affiche l’icône de LightDisks et l’espace disponible du disque de démarrage dans la barre des menus. L’affichage se met à jour chaque minute, démarre à l’ouverture de session et reste lorsque LightDisks est fermé ; cliquez dessus pour ouvrir LightDisks. Désactivez « Barre des menus » pour le retirer.",
 };

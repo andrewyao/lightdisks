@@ -4,6 +4,7 @@ pub mod color;
 pub mod hidden;
 pub mod i18n;
 pub mod layout;
+pub mod menubar;
 pub mod photos;
 pub mod render;
 pub mod render3d;

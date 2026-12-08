@@ -5,6 +5,8 @@ pub static TEXT: Text = Text {
     choose_folder_title: "スキャンするフォルダを選択",
     help: "ヘルプ",
     help_title: "lightdisks の使い方",
+    menu_bar: "メニューバー",
+    menu_bar_tip: "LightDisks を閉じていても、起動ディスクの空き容量をメニューバーに表示します。クリックすると LightDisks が開きます。",
     close: "閉じる",
     language: "言語",
     rescan: "再スキャン",
@@ -110,4 +112,6 @@ pub static TEXT: Text = Text {
     help_status: "下部のバーには、ポインタの下にある項目または選択中の項目のサイズ、\
                   表示全体に占める割合、パスが表示されます。何もない場合は合計が表示されます。\
                   お知らせや読み取れない項目もここに表示され、右端にはディスクの空き容量が表示されます。",
+    help_menu_bar_title: "メニューバー",
+    help_menu_bar: "ツールバーの「メニューバー」をオンにすると、LightDisks のアイコンと起動ディスクの空き容量がメニューバーに表示されます。1 分ごとに更新され、ログイン時に起動し、LightDisks を閉じても残ります。クリックすると LightDisks が開きます。「メニューバー」をオフにすると消えます。",
 };

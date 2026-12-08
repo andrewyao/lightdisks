@@ -23,6 +23,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET="${1:?usage: $0 <target-triple> <out.dmg>}"
 OUT="${2:?usage: $0 <target-triple> <out.dmg>}"
 BIN_NAME="lightdisks"
+MENU_BIN="lightdisks-menu"
 IDENTITY="${MACOS_SIGN_IDENTITY:-}"
 
 if [[ -n "$IDENTITY" ]]; then
@@ -47,16 +48,24 @@ trap cleanup EXIT
 export MACOSX_DEPLOYMENT_TARGET=11.0
 rustup target add "$TARGET"
 echo "==> Building release binary for $TARGET"
-cargo build --release --bin "$BIN_NAME" --target "$TARGET" --manifest-path "$ROOT/Cargo.toml"
+cargo build --release --bin "$BIN_NAME" --bin "$MENU_BIN" --target "$TARGET" --manifest-path "$ROOT/Cargo.toml"
 
 APP="$STAGE/LightDisks.app"
+# The menu bar helper, a login item that SMAppService finds by this path.
+MENU_APP="$APP/Contents/Library/LoginItems/LightDisks Menu.app"
 echo "==> Assembling LightDisks.app"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" \
+  "$MENU_APP/Contents/MacOS" "$MENU_APP/Contents/Resources"
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
+cp "$ROOT/Menu-Info.plist" "$MENU_APP/Contents/Info.plist"
 if [[ -n "${LIGHTDISKS_VERSION:-}" ]]; then
-  plutil -replace CFBundleVersion -string "$LIGHTDISKS_VERSION" "$APP/Contents/Info.plist"
-  plutil -replace CFBundleShortVersionString -string "$LIGHTDISKS_VERSION" "$APP/Contents/Info.plist"
+  for plist in "$APP/Contents/Info.plist" "$MENU_APP/Contents/Info.plist"; do
+    plutil -replace CFBundleVersion -string "$LIGHTDISKS_VERSION" "$plist"
+    plutil -replace CFBundleShortVersionString -string "$LIGHTDISKS_VERSION" "$plist"
+  done
 fi
+cp "$ROOT/target/$TARGET/release/$MENU_BIN" "$MENU_APP/Contents/MacOS/$MENU_BIN"
+cp "$ROOT/assets/icon/AppIcon.icns" "$MENU_APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/target/$TARGET/release/$BIN_NAME" "$APP/Contents/MacOS/$BIN_NAME"
 chmod +x "$APP/Contents/MacOS/$BIN_NAME"
 # Rendered from assets/icon/lightdisks.svg by scripts/make-icons.sh.
@@ -64,14 +73,17 @@ cp "$ROOT/assets/icon/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/"
 
 # The linker signs only the binary, which leaves the bundle's signature invalid
-# and makes Gatekeeper call a downloaded copy "damaged". Notarization requires
+# and makes Gatekeeper call a downloaded copy "damaged". The helper inside is
+# signed first, since signing a bundle seals the code nested in it. Notarization requires
 # the hardened runtime and a secure timestamp. The ad-hoc fallback downgrades
 # "damaged" to an "Open Anyway" prompt.
 if [[ -n "$IDENTITY" ]]; then
   echo "==> Signing LightDisks.app as $IDENTITY"
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$MENU_APP"
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
 else
   echo "==> Ad-hoc signing LightDisks.app (MACOS_SIGN_IDENTITY unset)"
+  codesign --force --sign - "$MENU_APP"
   codesign --force --sign - "$APP"
 fi
 codesign --verify --strict --verbose=2 "$APP"

@@ -5,6 +5,8 @@ pub static TEXT: Text = Text {
     choose_folder_title: "Ordner zum Scannen auswählen",
     help: "Hilfe",
     help_title: "So verwendest du lightdisks",
+    menu_bar: "Menüleiste",
+    menu_bar_tip: "Zeigt den freien Speicher des Startvolumes in der Menüleiste, auch wenn LightDisks geschlossen ist. Ein Klick darauf öffnet LightDisks.",
     close: "Schließen",
     language: "Sprache",
     rescan: "Erneut scannen",
@@ -114,4 +116,6 @@ pub static TEXT: Text = Text {
                   dem Zeiger oder des ausgewählten Objekts, sonst die Gesamtgröße. Hinweise und \
                   nicht lesbare Objekte erscheinen ebenfalls dort, rechts der freie Speicher des \
                   Volumes.",
+    help_menu_bar_title: "Menüleiste",
+    help_menu_bar: "„Menüleiste“ in der Symbolleiste zeigt das LightDisks-Symbol und den freien Speicher des Startvolumes in der Menüleiste. Die Anzeige wird jede Minute aktualisiert, startet bei der Anmeldung und bleibt, wenn LightDisks geschlossen ist; ein Klick darauf öffnet LightDisks. Schalte „Menüleiste“ aus, um sie zu entfernen.",
 };

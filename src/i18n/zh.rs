@@ -5,6 +5,8 @@ pub static TEXT: Text = Text {
     choose_folder_title: "选取要扫描的文件夹",
     help: "帮助",
     help_title: "如何使用 lightdisks",
+    menu_bar: "菜单栏",
+    menu_bar_tip: "在菜单栏中显示启动磁盘的可用空间，即使 LightDisks 已关闭。点按即可打开 LightDisks。",
     close: "关闭",
     language: "语言",
     rescan: "重新扫描",
@@ -103,4 +105,6 @@ pub static TEXT: Text = Text {
     help_status: "底部栏显示指针下方或所选项目的大小、在当前视图中所占比例及其路径；\
                   未选择任何项目时显示总计。通知和无法读取的项目也会显示在这里，\
                   右侧显示磁盘的可用空间。",
+    help_menu_bar_title: "菜单栏",
+    help_menu_bar: "工具栏中的“菜单栏”会在菜单栏中显示 LightDisks 图标和启动磁盘的可用空间。它每分钟刷新一次，登录时启动，LightDisks 关闭后仍会保留；点按即可打开 LightDisks。关闭“菜单栏”即可移除。",
 };
