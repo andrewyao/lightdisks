@@ -11,6 +11,7 @@ use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor
 use crate::city::{self, Block, Part, Projection, StreetMap, Vec3};
 use crate::color::Rgb;
 use crate::layout::Rect;
+use crate::materials::{self, Material};
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -218,6 +219,10 @@ pub struct CityRenderer {
     frame_group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
+    /// The materials' colour and detail maps, one layer each, and how
+    /// they are sampled.
+    skins: [wgpu::TextureView; 2],
+    skin_sampler: wgpu::Sampler,
     surroundings_layout: wgpu::BindGroupLayout,
     ao_layout: wgpu::BindGroupLayout,
     ao_blur_layout: wgpu::BindGroupLayout,
@@ -357,6 +362,27 @@ impl CityRenderer {
             },
             count: None,
         };
+        let skin_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let skins = skins(device, &state.queue);
+        let skin_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("city skins"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
         let surroundings_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("city surroundings"),
@@ -394,6 +420,14 @@ impl CityRenderer {
                         count: None,
                     },
                     texture_entry(4),
+                    skin_entry(5),
+                    skin_entry(6),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
                 ],
             });
         let depth_entry = |binding| wgpu::BindGroupLayoutEntry {
@@ -650,6 +684,8 @@ impl CityRenderer {
             frame_group,
             shadow_view,
             shadow_sampler,
+            skins,
+            skin_sampler,
             surroundings_layout,
             ao_layout,
             ao_blur_layout,
@@ -770,6 +806,18 @@ impl CityRenderer {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&t.ao),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.skins[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&self.skins[1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&self.skin_sampler),
+                },
             ],
         }));
     }
@@ -863,6 +911,47 @@ impl CityRenderer {
         });
         self.surroundings = None;
     }
+}
+
+/// The materials of `materials.rs` as two texture arrays: colour with
+/// occlusion, and normal with roughness.
+fn skins(device: &wgpu::Device, queue: &wgpu::Queue) -> [wgpu::TextureView; 2] {
+    use egui_wgpu::wgpu::util::DeviceExt as _;
+    let (color, detail) = materials::packed();
+    let make = |label, format, data: &[u8]| {
+        device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: materials::SIZE as u32,
+                        height: materials::SIZE as u32,
+                        depth_or_array_layers: Material::ALL.len() as u32,
+                    },
+                    mip_level_count: materials::MIPS,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                data,
+            )
+            .create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+    };
+    [
+        make(
+            "city skin colour",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &color,
+        ),
+        make("city skin detail", wgpu::TextureFormat::Rgba8Unorm, &detail),
+    ]
 }
 
 fn full_pass(
