@@ -9,6 +9,9 @@ use objc2_app_kit::NSRunningApplication;
 use objc2_foundation::NSString;
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
+/// LightDisks.app's CFBundleIdentifier, from Info.plist.
+pub const APP_BUNDLE_ID: &str = "app.lightdisks";
+
 /// The helper's CFBundleIdentifier, from Menu-Info.plist.
 pub const BUNDLE_ID: &str = "app.lightdisks.menu";
 
