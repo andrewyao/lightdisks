@@ -34,6 +34,14 @@ pub static TEXT: Text = Text {
                      réanalysez pour actualiser",
     folders: "Dossiers",
     file_types: "Types de fichiers",
+    last_used: "Dernière utilisation",
+    last_used_ago: "utilisé {}",
+    age_month: "Dernier mois",
+    age_half_year: "1 à 6 mois",
+    age_year: "6 à 12 mois",
+    age_two_years: "1 à 2 ans",
+    age_older: "Plus de 2 ans",
+    age_note: "Dernière lecture ou modification de son contenu. macOS n’enregistre que la première lecture après chaque modification : un fichier souvent lu mais jamais modifié peut sembler plus ancien qu’il ne l’est.",
     depth: "profondeur",
     reset_view: "Réinitialiser la vue",
     files_item: "(fichiers)",
@@ -77,7 +85,7 @@ pub static TEXT: Text = Text {
     help_start: "Cliquez sur une carte de l’écran d’accueil pour analyser votre dossier de \
                  départ, le disque dur principal ou un autre volume monté. « Choisir un dossier à \
                  analyser… », ou Ouvrir… dans la barre d’outils, analyse n’importe quel dossier. \
-                 Annuler interrompt une analyse en cours.",
+                 Annuler interrompt une analyse en cours. LightDisks commence par analyser votre dossier de départ ; Annuler ramène à l’écran d’accueil.",
     help_views_title: "Dossiers et Types de fichiers",
     help_views: "Dossiers affiche chaque dossier sous forme de case proportionnelle à l’espace \
                  qu’il occupe, avec ses sous-dossiers imbriqués. Types de fichiers colore chaque \
@@ -87,7 +95,9 @@ pub static TEXT: Text = Text {
     help_dims: "La 2D dessine des cases à plat. La 3D élève les dossiers en ville : le style d’un \
                 bâtiment indique le type de fichiers qu’il contient, et les plus anciens sont plus \
                 sombres. Le curseur de profondeur règle le nombre de niveaux de sous-dossiers \
-                affichés. Passer en 3D le règle sur 1, revenir en 2D sur 2.",
+                affichés. Passer en 3D le règle sur 1, revenir en 2D sur 2. LightDisks retient celle que vous avez utilisée en dernier.",
+    help_age_title: "Dernière utilisation",
+    help_age: "Dernière utilisation colore chaque dossier selon la lecture ou la modification la plus récente de son contenu, du bleu pour ce mois au rouge pour plus de deux ans. Les dossiers rouges contiennent des fichiers que personne n’a touchés depuis longtemps. macOS n’enregistre que la première lecture après chaque modification : voyez le rouge comme une piste à vérifier, pas une preuve.",
     help_moving_title: "Navigation",
     help_moving: "Cliquez sur un élément pour le sélectionner. Double-cliquez sur un dossier pour \
                   l’ouvrir. Haut, ou un dossier du chemin en haut, permet de revenir en arrière. \

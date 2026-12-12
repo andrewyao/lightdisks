@@ -10,6 +10,7 @@ pub fn node(name: &str, parent: Option<u32>, size: u64, kind: Kind) -> Node {
         parent: parent.map(NodeId),
         size,
         modified: 0,
+        accessed: 0,
         kind,
     }
 }

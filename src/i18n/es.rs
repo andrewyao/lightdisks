@@ -34,6 +34,14 @@ pub static TEXT: Text = Text {
                      para actualizar",
     folders: "Carpetas",
     file_types: "Tipos de archivo",
+    last_used: "Último uso",
+    last_used_ago: "último uso {}",
+    age_month: "Último mes",
+    age_half_year: "1–6 meses",
+    age_year: "6–12 meses",
+    age_two_years: "1–2 años",
+    age_older: "Más de 2 años",
+    age_note: "Cuándo se leyó o modificó por última vez algo de su interior. macOS solo registra la primera lectura tras cada cambio, así que un archivo que se lee a menudo pero nunca cambia puede parecer más antiguo de lo que es.",
     depth: "profundidad",
     reset_view: "Restablecer vista",
     files_item: "(archivos)",
@@ -77,7 +85,7 @@ pub static TEXT: Text = Text {
     help_start: "Haz clic en una tarjeta de la pantalla de inicio para analizar tu carpeta de \
                  inicio, el disco duro principal u otro volumen montado. «Seleccionar una \
                  carpeta para analizar…», o Abrir… en la barra de herramientas, analiza cualquier \
-                 carpeta. Cancelar detiene un análisis en curso.",
+                 carpeta. Cancelar detiene un análisis en curso. LightDisks empieza analizando tu carpeta de inicio; Cancelar vuelve a la pantalla de inicio.",
     help_views_title: "Carpetas y Tipos de archivo",
     help_views: "Carpetas muestra cada carpeta como un recuadro proporcional al espacio que \
                  ocupa, con sus subcarpetas anidadas dentro. Tipos de archivo colorea cada archivo \
@@ -86,7 +94,9 @@ pub static TEXT: Text = Text {
     help_dims: "2D dibuja recuadros planos. 3D levanta las carpetas como una ciudad: el estilo de \
                 un edificio indica qué tipo de archivos contiene, y los más antiguos son más \
                 oscuros. El regulador de profundidad fija cuántos niveles de subcarpetas se \
-                muestran. Al pasar a 3D se pone en 1, y al volver a 2D, en 2.",
+                muestran. Al pasar a 3D se pone en 1, y al volver a 2D, en 2. LightDisks recuerda cuál usaste la última vez.",
+    help_age_title: "Último uso",
+    help_age: "Último uso colorea cada carpeta según la lectura o el cambio más reciente de su contenido, del azul para este mes al rojo para más de dos años. Las carpetas rojas guardan archivos que nadie ha tocado en mucho tiempo. macOS solo registra la primera lectura tras cada cambio, así que toma el rojo como una pista que comprobar, no como una prueba.",
     help_moving_title: "Desplazarse",
     help_moving: "Haz clic en un ítem para seleccionarlo. Haz doble clic en una carpeta para \
                   abrirla. Subir, o cualquier carpeta de la ruta de arriba, te lleva de vuelta. En \

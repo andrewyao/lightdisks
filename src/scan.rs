@@ -58,6 +58,7 @@ struct Raw {
     parent: u32,
     size: u64,
     modified: i64,
+    accessed: i64,
     kind: RawKind,
 }
 
@@ -125,6 +126,7 @@ pub fn scan(
             parent: 0,
             size: 0,
             modified: root_meta.mtime(),
+            accessed: root_meta.atime(),
             kind: RawKind::Dir,
         }],
         exts: ExtTable::default(),
@@ -261,6 +263,7 @@ impl Builder<'_> {
                 parent: 0,
                 size: 0,
                 modified: 0,
+                accessed: 0,
                 kind: RawKind::Other,
             });
         }
@@ -286,6 +289,7 @@ impl Builder<'_> {
                 parent: batch.parent,
                 size,
                 modified: e.modified,
+                accessed: e.accessed,
                 kind,
             };
             self.progress.bytes += size;
@@ -336,6 +340,7 @@ fn build(mut raws: Vec<Raw>, exts: ExtTable, root_path: PathBuf, errors: u64) ->
         parent: None,
         size: raws[0].size,
         modified: raws[0].modified,
+        accessed: raws[0].accessed,
         kind: Kind::Dir { children: 0..0 },
     });
     raw_of.push(0);
@@ -359,6 +364,7 @@ fn build(mut raws: Vec<Raw>, exts: ExtTable, root_path: PathBuf, errors: u64) ->
                     parent: Some(NodeId(i as u32)),
                     size: raw.size,
                     modified: raw.modified,
+                    accessed: raw.accessed,
                     kind,
                 });
                 raw_of.push(k);
@@ -389,9 +395,10 @@ mod bulk {
     use std::path::Path;
 
     use libc::{
-        ATTR_BIT_MAP_COUNT, ATTR_CMN_DEVID, ATTR_CMN_FILEID, ATTR_CMN_FLAGS, ATTR_CMN_MODTIME,
-        ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS, ATTR_DIR_MOUNTSTATUS,
-        ATTR_FILE_ALLOCSIZE, ATTR_FILE_LINKCOUNT, DIR_MNTSTATUS_MNTPOINT, FSOPT_PACK_INVAL_ATTRS,
+        ATTR_BIT_MAP_COUNT, ATTR_CMN_ACCTIME, ATTR_CMN_DEVID, ATTR_CMN_FILEID, ATTR_CMN_FLAGS,
+        ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS,
+        ATTR_DIR_MOUNTSTATUS, ATTR_FILE_ALLOCSIZE, ATTR_FILE_LINKCOUNT, DIR_MNTSTATUS_MNTPOINT,
+        FSOPT_PACK_INVAL_ATTRS,
     };
 
     /// <sys/attr.h>; libc does not export it.
@@ -408,6 +415,7 @@ mod bulk {
         | ATTR_CMN_DEVID
         | ATTR_CMN_OBJTYPE
         | ATTR_CMN_MODTIME
+        | ATTR_CMN_ACCTIME
         | ATTR_CMN_FLAGS
         | ATTR_CMN_FILEID;
     const REQUIRED: u32 = ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID;
@@ -436,6 +444,8 @@ mod bulk {
         pub alloc: u64,
         /// Unix seconds; zero when the volume does not report it.
         pub modified: i64,
+        /// Last read, in Unix seconds; zero when the volume does not report it.
+        pub accessed: i64,
         /// A firmlink or a mount point. `dev` and `ino` describe the entry
         /// itself, not the directory that opening it reaches.
         pub redirects: bool,
@@ -521,6 +531,7 @@ mod bulk {
         let dev = f.i32()?;
         let objtype = f.u32()?;
         let (modified, _nanos) = (f.i64()?, f.i64()?);
+        let (accessed, _nanos) = (f.i64()?, f.i64()?);
         let flags = f.u32()?;
         let ino = f.u64()?;
 
@@ -565,6 +576,11 @@ mod bulk {
             alloc,
             modified: if returned_common & ATTR_CMN_MODTIME != 0 {
                 modified
+            } else {
+                0
+            },
+            accessed: if returned_common & ATTR_CMN_ACCTIME != 0 {
+                accessed
             } else {
                 0
             },

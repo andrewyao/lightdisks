@@ -34,6 +34,14 @@ pub static TEXT: Text = Text {
                      zum Aktualisieren erneut scannen",
     folders: "Ordner",
     file_types: "Dateitypen",
+    last_used: "Zuletzt benutzt",
+    last_used_ago: "zuletzt benutzt {}",
+    age_month: "Letzter Monat",
+    age_half_year: "1–6 Monate",
+    age_year: "6–12 Monate",
+    age_two_years: "1–2 Jahre",
+    age_older: "Über 2 Jahre",
+    age_note: "Wann zuletzt etwas darin gelesen oder geändert wurde. macOS erfasst nur das erste Lesen nach jeder Änderung, daher kann eine oft gelesene, nie geänderte Datei älter wirken, als sie ist.",
     depth: "Tiefe",
     reset_view: "Ansicht zurücksetzen",
     files_item: "(Dateien)",
@@ -76,7 +84,7 @@ pub static TEXT: Text = Text {
     help_start: "Klicke auf dem Startbildschirm auf eine Karte, um deinen Benutzerordner, die \
                  Hauptfestplatte oder ein anderes aktiviertes Volume zu scannen. Mit „Ordner zum \
                  Scannen auswählen …“ oder „Öffnen …“ in der Symbolleiste scannst du einen \
-                 beliebigen Ordner. „Abbrechen“ beendet einen laufenden Scan.",
+                 beliebigen Ordner. „Abbrechen“ beendet einen laufenden Scan. LightDisks scannt beim Start deinen Benutzerordner; „Abbrechen“ führt zum Startbildschirm.",
     help_views_title: "Ordner und Dateitypen",
     help_views: "„Ordner“ zeigt jeden Ordner als Feld, dessen Größe seinem Speicherbedarf \
                  entspricht, mit seinen Unterordnern darin. „Dateitypen“ färbt jede Datei nach \
@@ -85,7 +93,9 @@ pub static TEXT: Text = Text {
     help_dims: "2D zeigt flache Felder. 3D lässt die Ordner zu einer Stadt emporwachsen: Der Stil \
                 eines Gebäudes zeigt, welche Art von Dateien es enthält, und ältere Gebäude sind \
                 dunkler. Der Regler „Tiefe“ legt fest, wie viele Ebenen von Unterordnern zu sehen \
-                sind. Beim Wechsel zu 3D wird er auf 1 gesetzt, zurück zu 2D auf 2.",
+                sind. Beim Wechsel zu 3D wird er auf 1 gesetzt, zurück zu 2D auf 2. LightDisks merkt sich, welche Ansicht du zuletzt benutzt hast.",
+    help_age_title: "Zuletzt benutzt",
+    help_age: "„Zuletzt benutzt“ färbt jeden Ordner danach, wann zuletzt etwas darin gelesen oder geändert wurde: Blau für diesen Monat bis Rot für über zwei Jahre. Rote Ordner enthalten Dateien, die lange niemand angerührt hat. macOS erfasst nur das erste Lesen nach jeder Änderung, daher ist Rot ein Hinweis zum Prüfen, kein Beweis.",
     help_moving_title: "Navigieren",
     help_moving: "Klicke auf ein Objekt, um es auszuwählen. Doppelklicke auf einen Ordner, um ihn \
                   zu öffnen. „Nach oben“ oder ein Ordner im Pfad oben führt zurück. In \

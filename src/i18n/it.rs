@@ -34,6 +34,14 @@ pub static TEXT: Text = Text {
                      rianalizza per aggiornare",
     folders: "Cartelle",
     file_types: "Tipi di file",
+    last_used: "Ultimo uso",
+    last_used_ago: "ultimo uso {}",
+    age_month: "Ultimo mese",
+    age_half_year: "1–6 mesi",
+    age_year: "6–12 mesi",
+    age_two_years: "1–2 anni",
+    age_older: "Oltre 2 anni",
+    age_note: "Quando qualcosa al suo interno è stato letto o modificato l’ultima volta. macOS registra solo la prima lettura dopo ogni modifica, quindi un file letto spesso ma mai modificato può sembrare più vecchio di quanto sia.",
     depth: "profondità",
     reset_view: "Ripristina vista",
     files_item: "(file)",
@@ -76,7 +84,7 @@ pub static TEXT: Text = Text {
     help_start: "Fai clic su una scheda nella schermata iniziale per analizzare la cartella \
                  Inizio, il disco rigido principale o un altro volume montato. «Scegli una \
                  cartella da analizzare…», o Apri… nella barra degli strumenti, analizza \
-                 qualsiasi cartella. Annulla interrompe un’analisi in corso.",
+                 qualsiasi cartella. Annulla interrompe un’analisi in corso. All’avvio LightDisks analizza la cartella Inizio; Annulla riporta alla schermata iniziale.",
     help_views_title: "Cartelle e Tipi di file",
     help_views: "Cartelle mostra ogni cartella come un riquadro proporzionato allo spazio che \
                  occupa, con le sottocartelle annidate all’interno. Tipi di file colora ogni file \
@@ -85,7 +93,9 @@ pub static TEXT: Text = Text {
     help_dims: "Il 2D disegna riquadri piatti. Il 3D trasforma le cartelle in una città: lo stile \
                 di un edificio indica il tipo di file che contiene e gli edifici più vecchi sono \
                 più scuri. Il cursore della profondità imposta quanti livelli di sottocartelle \
-                mostrare. Passando al 3D viene impostato a 1, tornando al 2D a 2.",
+                mostrare. Passando al 3D viene impostato a 1, tornando al 2D a 2. LightDisks ricorda quale hai usato per ultimo.",
+    help_age_title: "Ultimo uso",
+    help_age: "Ultimo uso colora ogni cartella in base alla lettura o modifica più recente del suo contenuto, dal blu per questo mese al rosso per oltre due anni. Le cartelle rosse contengono file che nessuno tocca da molto tempo. macOS registra solo la prima lettura dopo ogni modifica, quindi considera il rosso un indizio da verificare, non una prova.",
     help_moving_title: "Spostarsi",
     help_moving: "Fai clic su un elemento per selezionarlo. Fai doppio clic su una cartella per \
                   aprirla. Su, o una cartella nel percorso in alto, riporta indietro. In Tipi di \

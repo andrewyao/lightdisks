@@ -266,3 +266,24 @@ fn records_each_entrys_modification_time() {
     let sub_mtime = fs::metadata(dir.path().join("sub")).unwrap().mtime();
     assert_eq!(tree.node(sub).modified, sub_mtime);
 }
+
+#[test]
+fn records_each_entrys_access_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("read.txt");
+    write(&file, 10);
+    let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    let times = fs::FileTimes::new()
+        .set_modified(at(1_000_000_000))
+        .set_accessed(at(1_500_000_000));
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+    let tree = scan::scan(dir.path(), |_| ControlFlow::Continue(())).unwrap();
+    let read = tree.find_child(Tree::ROOT, "read.txt").unwrap();
+    assert_eq!(tree.node(read).accessed, 1_500_000_000);
+    assert_eq!(tree.node(read).modified, 1_000_000_000);
+}

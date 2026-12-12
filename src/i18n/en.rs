@@ -33,6 +33,14 @@ pub static TEXT: Text = Text {
     missed_changes: "Some changes on disk may have been missed; Rescan to refresh",
     folders: "Folders",
     file_types: "File types",
+    last_used: "Last used",
+    last_used_ago: "last used {}",
+    age_month: "Past month",
+    age_half_year: "1–6 months",
+    age_year: "6–12 months",
+    age_two_years: "1–2 years",
+    age_older: "Over 2 years",
+    age_note: "When anything inside was last read or changed. macOS records only the first read after each change, so a file read often but never changed can look older than it is.",
     depth: "depth",
     reset_view: "Reset view",
     files_item: "(files)",
@@ -72,9 +80,10 @@ pub static TEXT: Text = Text {
     year_ago: "{} year ago",
     years_ago: "{} years ago",
     help_start_title: "Getting started",
-    help_start: "Click a card on the start screen to scan your home folder, the main hard disk, \
-                 or another mounted volume. “Choose a folder to scan…”, or Open… in the toolbar, \
-                 scans any folder. Cancel stops a scan in progress.",
+    help_start: "LightDisks starts by scanning your home folder. Cancel stops a scan in progress \
+                 and shows the start screen, where a card scans your home folder, the main hard \
+                 disk, or another mounted volume. “Choose a folder to scan…”, or Open… in the \
+                 toolbar, scans any folder.",
     help_views_title: "Folders and File types",
     help_views: "Folders shows each folder as a box sized by the space it takes, with its \
                  subfolders nested inside. File types colors every file by its extension; the \
@@ -83,7 +92,9 @@ pub static TEXT: Text = Text {
     help_dims: "2D draws flat boxes. 3D raises the folders into a city: a building's style shows \
                 what kind of files it holds, and older buildings are darker. The depth slider \
                 sets how many levels of subfolders are shown. Switching to 3D sets it to 1, and \
-                back to 2D sets it to 2.",
+                back to 2D sets it to 2. LightDisks remembers which of the two you used last.",
+    help_age_title: "Last used",
+    help_age: "Last used colors each folder by the newest read or change of anything inside it, from blue for this month to red for over two years. Red folders hold files nobody has touched in a long time. macOS records only the first read after each change, so treat red as a lead to check, not proof.",
     help_moving_title: "Moving around",
     help_moving: "Click an item to select it. Double-click a folder to open it. Up, or any \
                   folder in the path at the top, goes back out. In File types, double-clicking \

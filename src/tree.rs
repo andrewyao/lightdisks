@@ -22,6 +22,9 @@ pub struct Node {
     pub size: u64,
     /// Last modification time of the entry itself, in Unix seconds.
     pub modified: i64,
+    /// Last read of the entry itself, in Unix seconds. APFS updates it only
+    /// on the first read after each modification, so later reads go unseen.
+    pub accessed: i64,
     pub kind: Kind,
 }
 
@@ -206,6 +209,7 @@ impl Tree {
         }
         let d = &mut self.nodes[dir.0 as usize];
         d.modified = root.modified;
+        d.accessed = root.accessed;
         d.kind = kind(root.kind);
         let ancestors: Vec<NodeId> = self.ancestors(dir).collect();
         for a in ancestors {

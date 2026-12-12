@@ -12,6 +12,7 @@ use eframe::egui::{
 };
 use eframe::egui_wgpu;
 
+use crate::age::{self, Age};
 use crate::city::{self, Block, Camera, District, Morph, Part, Projection, StreetMap};
 
 use crate::color::{self, OTHER, Palette, Rgb};
@@ -42,8 +43,69 @@ pub enum View {
     Folders {
         depth: u8,
         city: bool,
+        tint: Tint,
     },
     FileTypes,
+}
+
+/// What the folder view's colors say.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tint {
+    /// Each top-level folder its own hue.
+    Folder,
+    /// How long since anything inside was used, from `age`.
+    Age,
+}
+
+impl View {
+    fn folders(tint: Tint) -> Self {
+        let city = prefs::city();
+        View::Folders {
+            depth: start_depth(city),
+            city,
+            tint,
+        }
+    }
+
+    fn tint(self) -> Option<Tint> {
+        match self {
+            View::Folders { tint, .. } => Some(tint),
+            View::FileTypes => None,
+        }
+    }
+}
+
+/// The depth each folder view starts from: 2D at `DEFAULT_DEPTH`, 3D at the
+/// top level only.
+fn start_depth(city: bool) -> u8 {
+    if city { 1 } else { DEFAULT_DEPTH }
+}
+
+/// Whether the folders were last shown in 3D, kept beside the language
+/// setting.
+mod prefs {
+    use std::path::PathBuf;
+
+    fn file() -> Option<PathBuf> {
+        Some(std::env::home_dir()?.join("Library/Application Support/lightdisks/dimensions"))
+    }
+
+    pub fn city() -> bool {
+        file()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .is_some_and(|s| s.trim() == "3d")
+    }
+
+    pub fn set_city(on: bool) {
+        let Some(path) = file() else { return };
+        let saved = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, if on { "3d" } else { "2d" }));
+        if let Err(e) = saved {
+            eprintln!("lightdisks: saving {}: {e}", path.display());
+        }
+    }
 }
 
 pub enum Phase {
@@ -105,6 +167,8 @@ pub struct Model {
     hidden: Hidden,
     /// Bumped whenever the tree or `hidden` changes, so the cached layout is rebuilt.
     revision: u64,
+    /// `age::last_used` as of the revision it was computed at, for Last used.
+    used: Option<(u64, Vec<i64>)>,
     layout: Option<LayoutCache>,
     camera: Camera,
     transition: Option<Transition>,
@@ -172,8 +236,9 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
         i18n::set(i18n::preferred());
-        // Without a folder, the start screen offers the disks and a folder picker.
-        let phase = match path {
+        // Without a folder, scan the home folder; cancelling it shows the
+        // start screen, which offers the disks and a folder picker.
+        let phase = match path.or_else(std::env::home_dir) {
             Some(path) => start_scan(&cc.egui_ctx, path),
             None => Phase::Picking,
         };
@@ -463,6 +528,7 @@ fn help_window(ctx: &egui::Context) -> bool {
         (t.help_start_title, t.help_start),
         (t.help_views_title, t.help_views),
         (t.help_dims_title, t.help_dims),
+        (t.help_age_title, t.help_age),
         (t.help_moving_title, t.help_moving),
         (t.help_camera_title, t.help_camera),
         (t.help_hide_title, t.help_hide),
@@ -711,10 +777,8 @@ impl Model {
             palette: Palette::new(&tree.exts),
             tree,
             root: Tree::ROOT,
-            view: View::Folders {
-                depth: DEFAULT_DEPTH,
-                city: false,
-            },
+            view: View::folders(Tint::Folder),
+            used: None,
             selected: None,
             hovered: None,
             confirm_trash: None,
@@ -808,25 +872,27 @@ impl Model {
     }
 
     fn view_controls(&mut self, ui: &mut egui::Ui) {
-        let folders = matches!(self.view, View::Folders { .. });
-        if ui.selectable_label(folders, t().folders).clicked() && !folders {
-            self.view = View::Folders {
-                depth: DEFAULT_DEPTH,
-                city: false,
-            };
+        for (label, tint) in [(t().folders, Tint::Folder), (t().last_used, Tint::Age)] {
+            let on = self.view.tint() == Some(tint);
+            if ui.selectable_label(on, label).clicked() && !on {
+                self.view = match self.view {
+                    View::Folders { depth, city, .. } => View::Folders { depth, city, tint },
+                    View::FileTypes => View::folders(tint),
+                };
+            }
         }
-        if ui.selectable_label(!folders, t().file_types).clicked() {
+        let types = self.view == View::FileTypes;
+        if ui.selectable_label(types, t().file_types).clicked() {
             self.view = View::FileTypes;
         }
-        if let View::Folders { depth, city } = &mut self.view {
+        if let View::Folders { depth, city, .. } = &mut self.view {
             ui.separator();
-            if ui.selectable_label(!*city, "2D").clicked() && *city {
-                *city = false;
-                *depth = DEFAULT_DEPTH;
-            }
-            if ui.selectable_label(*city, "3D").clicked() && !*city {
-                *city = true;
-                *depth = 1;
+            for (label, three_d) in [("2D", false), ("3D", true)] {
+                if ui.selectable_label(*city == three_d, label).clicked() && *city != three_d {
+                    *city = three_d;
+                    *depth = start_depth(three_d);
+                    prefs::set_city(three_d);
+                }
             }
             ui.add(egui::Slider::new(depth, 1..=MAX_DEPTH).text(t().depth));
             if *city && ui.button(t().reset_view).clicked() {
@@ -908,6 +974,10 @@ impl Model {
                     if root_bytes > 0 && self.tree.is_within(item.node(), self.root) {
                         ui.label(format!("{:.1}%", 100.0 * bytes as f64 / root_bytes as f64));
                     }
+                    if let Some(used) = self.item_used(item) {
+                        let days = (unix_now() - used) as f32 / 86_400.0;
+                        ui.label(fill(t().last_used_ago, &[&age_text(days)]));
+                    }
                     let mut path = self.tree.path(item.node()).display().to_string();
                     if let Item::Files { .. } = item {
                         path.push_str("  ");
@@ -951,10 +1021,16 @@ impl Model {
     fn folder_list(&mut self, ui: &mut egui::Ui) {
         ui.heading(&*self.tree.node(self.root).name);
         ui.add_space(4.0);
-        if matches!(self.view, View::Folders { city: true, .. }) {
-            district_legend(ui);
+        self.refresh_used();
+        match self.view {
+            View::Folders {
+                tint: Tint::Age, ..
+            } => age_legend(ui),
+            View::Folders { city: true, .. } => district_legend(ui),
+            _ => {}
         }
         let hues = top_hues(&self.tree, &self.hidden, self.root);
+        let now = unix_now();
         let root_bytes = self.hidden.size(&self.tree, self.root).max(1);
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("folders")
@@ -962,9 +1038,10 @@ impl Model {
                 .striped(true)
                 .show(ui, |ui| {
                     for (item, bytes) in layout::items(&self.tree, &self.hidden, self.root) {
-                        let fill = match item {
-                            Item::Node(id) => color::folder_fill(hues[&id], 1),
-                            Item::Files { .. } => color::files_fill(None, 1),
+                        let fill = match (self.item_used(item), item) {
+                            (Some(used), _) => color::folder_fill(Age::of(used, now).color(), 1),
+                            (None, Item::Node(id)) => color::folder_fill(hues[&id], 1),
+                            (None, Item::Files { .. }) => color::files_fill(None, 1),
                         };
                         swatch(ui, fill);
                         let name = self.item_name(item);
@@ -1017,6 +1094,26 @@ impl Model {
         }
     }
 
+    /// Brings `used` up to date when the view needs it.
+    fn refresh_used(&mut self) {
+        let stale = self
+            .used
+            .as_ref()
+            .is_none_or(|(rev, _)| *rev != self.revision);
+        if self.view.tint() == Some(Tint::Age) && stale {
+            self.used = Some((self.revision, age::last_used(&self.tree, &self.hidden)));
+        }
+    }
+
+    /// When `item` was last used, if the Last used view is showing.
+    fn item_used(&self, item: Item) -> Option<i64> {
+        let (_, used) = self
+            .used
+            .as_ref()
+            .filter(|_| self.view.tint() == Some(Tint::Age))?;
+        Some(age::of_item(&self.tree, used, item))
+    }
+
     fn treemap(&mut self, ui: &mut egui::Ui) {
         let (area, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let ppp = ui.ctx().pixels_per_point();
@@ -1034,6 +1131,7 @@ impl Model {
             view: self.view,
         };
         let now = ui.input(|i| i.time);
+        self.refresh_used();
         if self.layout.as_ref().is_none_or(|l| l.key != key) {
             let fresh = self.build_layout(ui.ctx(), key, area.size());
             if let Some(old) = &self.layout
@@ -1362,7 +1460,7 @@ impl Model {
 
     fn build_layout(&self, ctx: &egui::Context, key: LayoutKey, points: Vec2) -> LayoutCache {
         let drawn = match key.view {
-            View::Folders { depth, city } => {
+            View::Folders { depth, city, tint } => {
                 let rect = Rect {
                     x: 0.0,
                     y: 0.0,
@@ -1377,13 +1475,14 @@ impl Model {
                     depth,
                     MIN_FOLDER_PT,
                 );
-                let fills = folder_fills(&self.tree, &self.hidden, key.root, &tiles);
+                let fills = match (tint, &self.used) {
+                    (Tint::Age, Some((_, used))) => age_fills(&self.tree, used, &tiles),
+                    _ => folder_fills(&self.tree, &self.hidden, key.root, &tiles),
+                };
                 if city {
                     let stats = city::stats(&self.tree, &self.hidden);
                     let scale = rect.w.max(rect.h);
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs() as i64);
+                    let now = unix_now();
                     let blocks = city::build(&self.tree, &stats, &tiles, &fills, scale, now);
                     let parts = city::massing(&blocks, scale);
                     let streets = Arc::new(StreetMap::new(&blocks, rect, city::STREET_TEXELS));
@@ -1493,6 +1592,25 @@ fn folder_fills(tree: &Tree, hidden: &Hidden, root: NodeId, tiles: &[FolderTile]
             }
         })
         .collect()
+}
+
+/// Each tile colored by how long since anything in it was used, lighter at
+/// each depth like `folder_fills`.
+fn age_fills(tree: &Tree, used: &[i64], tiles: &[FolderTile]) -> Vec<Rgb> {
+    let now = unix_now();
+    tiles
+        .iter()
+        .map(|t| {
+            let hue = Age::of(age::of_item(tree, used, t.item), now).color();
+            color::folder_fill(hue, t.depth)
+        })
+        .collect()
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 fn paint_folder(
@@ -1798,6 +1916,27 @@ fn district_legend(ui: &mut egui::Ui) {
         }
     });
     ui.label(RichText::new(t().district_note).weak());
+    ui.separator();
+}
+
+/// The age colors, newest first, with the caveat about read times.
+fn age_legend(ui: &mut egui::Ui) {
+    let t = t();
+    let names = [
+        t.age_month,
+        t.age_half_year,
+        t.age_year,
+        t.age_two_years,
+        t.age_older,
+    ];
+    egui::Grid::new("ages").num_columns(2).show(ui, |ui| {
+        for (age, name) in Age::ALL.into_iter().zip(names) {
+            swatch(ui, color::folder_fill(age.color(), 1));
+            ui.label(name);
+            ui.end_row();
+        }
+    });
+    ui.label(RichText::new(t.age_note).weak());
     ui.separator();
 }
 
